@@ -1,0 +1,362 @@
+namespace bloodstack_image
+
+// bloodstack-image: image processing in pure Blood.
+//
+// One in-memory representation: 8-bit RGBA, row-major, top-left
+// origin, four bytes per pixel in `pixels`. Every decoder produces
+// it, every encoder and transform consumes it, so formats compose
+// with operations without conversion glue. See README for the
+// supported format subsets and their limits.
+
+pub struct Pixel {
+    r: u64 = 0,
+    g: u64 = 0,
+    b: u64 = 0,
+    a: u64 = 255,
+}
+
+pub struct Image {
+    width: u64 = 0,
+    height: u64 = 0,
+    // RGBA bytes, width * height * 4 long when valid.
+    pixels: Vec<u8> = [],
+}
+
+pub fn pixel(r: u64, g: u64, b: u64) -> Pixel {
+    Pixel { r: clamp255(r), g: clamp255(g), b: clamp255(b), a: 255 }
+}
+
+pub fn rgba(r: u64, g: u64, b: u64, a: u64) -> Pixel {
+    Pixel { r: clamp255(r), g: clamp255(g), b: clamp255(b), a: clamp255(a) }
+}
+
+pub fn clamp255(v: u64) -> u64 {
+    if v > 255 { 255 } else { v }
+}
+
+// ---------- construction ----------
+
+// Transparent-black image of the given size. Zero dimensions and
+// sizes whose byte count would overflow are errors, not panics.
+pub fn Image.new(width: u64, height: u64) -> Result<Image, str> {
+    let count = checked_pixel_bytes(width, height)
+    if count is .Err(msg) { return .Err(msg.clone()) }
+    let n = match count { .Ok(v) => v, .Err(_) => 0 }
+    .Ok(Image { width: width, height: height, pixels: Vec.filled<u8>(n, 0) })
+}
+
+pub fn Image.solid(width: u64, height: u64, fill: Pixel) -> Result<Image, str> {
+    let made = Image.new(width, height)
+    if made is .Err(msg) { return .Err(msg.clone()) }
+    let img = match made { .Ok(v) => v, .Err(_) => Image {} }
+    let i: u64 = 0
+    loop {
+        if i >= img.pixels.len() { break }
+        img.pixels[i] = clamp255(fill.r).to_u8()
+        img.pixels[i + 1] = clamp255(fill.g).to_u8()
+        img.pixels[i + 2] = clamp255(fill.b).to_u8()
+        img.pixels[i + 3] = clamp255(fill.a).to_u8()
+        i = i + 4
+    }
+    .Ok(img)
+}
+
+// Wrap existing RGBA bytes. The byte count must match exactly.
+pub fn Image.from_rgba(width: u64, height: u64, bytes: Vec<u8>) -> Result<Image, str> {
+    let count = checked_pixel_bytes(width, height)
+    if count is .Err(msg) { return .Err(msg.clone()) }
+    let n = match count { .Ok(v) => v, .Err(_) => 0 }
+    if bytes.len() != n {
+        return .Err("RGBA byte count ${bytes.len()} does not match ${width}x${height} (${n} bytes)")
+    }
+    .Ok(Image { width: width, height: height, pixels: bytes.clone() })
+}
+
+fn checked_pixel_bytes(width: u64, height: u64) -> Result<u64, str> {
+    if width == 0 || height == 0 {
+        return .Err("image dimensions must be at least 1x1, got ${width}x${height}")
+    }
+    // Cap at 2^28 pixels (1 GiB of RGBA) so a hostile header cannot
+    // ask for an unbounded allocation.
+    if width > 268435456 || height > 268435456 || width > 268435456 / height {
+        return .Err("image ${width}x${height} exceeds the 268435456-pixel limit")
+    }
+    .Ok(width * height * 4)
+}
+
+pub fn Image.is_valid(img: Image) -> bool {
+    img.width > 0 && img.height > 0 && img.pixels.len() == img.width * img.height * 4
+}
+
+pub fn Image.pixel_count(img: Image) -> u64 { img.width * img.height }
+
+// ---------- pixel access ----------
+
+pub fn Image.get(img: Image, x: u64, y: u64) -> Option<Pixel> {
+    if x >= img.width || y >= img.height { return .None }
+    let i = (y * img.width + x) * 4
+    if i + 3 >= img.pixels.len() { return .None }
+    .Some(Pixel {
+        r: img.pixels[i].to_u64(),
+        g: img.pixels[i + 1].to_u64(),
+        b: img.pixels[i + 2].to_u64(),
+        a: img.pixels[i + 3].to_u64(),
+    })
+}
+
+// Writes one pixel; returns false when (x, y) is outside the image.
+pub fn Image.set(mut img: Image, x: u64, y: u64, p: Pixel) -> bool {
+    if x >= img.width || y >= img.height { return false }
+    let i = (y * img.width + x) * 4
+    if i + 3 >= img.pixels.len() { return false }
+    img.pixels[i] = clamp255(p.r).to_u8()
+    img.pixels[i + 1] = clamp255(p.g).to_u8()
+    img.pixels[i + 2] = clamp255(p.b).to_u8()
+    img.pixels[i + 3] = clamp255(p.a).to_u8()
+    true
+}
+
+fn px_at(img: Image, x: u64, y: u64) -> Pixel {
+    img.get(x, y) ?? Pixel {}
+}
+
+// ---------- geometry ----------
+
+// Crop to the rectangle starting at (x, y). The rectangle must lie
+// fully inside the image.
+pub fn Image.crop(img: Image, x: u64, y: u64, width: u64, height: u64) -> Result<Image, str> {
+    if !img.is_valid() { return .Err("cannot crop an invalid image") }
+    if width == 0 || height == 0 {
+        return .Err("crop size must be at least 1x1, got ${width}x${height}")
+    }
+    if x >= img.width || y >= img.height || width > img.width - x || height > img.height - y {
+        return .Err("crop ${width}x${height} at (${x}, ${y}) leaves the ${img.width}x${img.height} image")
+    }
+    let made = Image.new(width, height)
+    if made is .Err(msg) { return .Err(msg.clone()) }
+    let out = match made { .Ok(v) => v, .Err(_) => Image {} }
+    let row: u64 = 0
+    loop {
+        if row >= height { break }
+        let col: u64 = 0
+        loop {
+            if col >= width { break }
+            out.set(col, row, px_at(img, x + col, y + row))
+            col = col + 1
+        }
+        row = row + 1
+    }
+    .Ok(out)
+}
+
+// Nearest-neighbour resize. Each destination pixel samples the
+// source pixel whose centre it falls in, so upscaling repeats
+// pixels in even blocks and downscaling picks a regular grid.
+pub fn Image.resize_nearest(img: Image, width: u64, height: u64) -> Result<Image, str> {
+    if !img.is_valid() { return .Err("cannot resize an invalid image") }
+    let made = Image.new(width, height)
+    if made is .Err(msg) { return .Err(msg.clone()) }
+    let out = match made { .Ok(v) => v, .Err(_) => Image {} }
+    let y: u64 = 0
+    loop {
+        if y >= height { break }
+        let sy = ((2 * y + 1) * img.height) / (2 * height)
+        let x: u64 = 0
+        loop {
+            if x >= width { break }
+            let sx = ((2 * x + 1) * img.width) / (2 * width)
+            out.set(x, y, px_at(img, sx, sy))
+            x = x + 1
+        }
+        y = y + 1
+    }
+    .Ok(out)
+}
+
+// Bilinear resize. Destination centres map onto source coordinates
+// (align-corners-off convention), edges clamp, and each channel —
+// alpha included — interpolates independently.
+pub fn Image.resize_bilinear(img: Image, width: u64, height: u64) -> Result<Image, str> {
+    if !img.is_valid() { return .Err("cannot resize an invalid image") }
+    let made = Image.new(width, height)
+    if made is .Err(msg) { return .Err(msg.clone()) }
+    let out = match made { .Ok(v) => v, .Err(_) => Image {} }
+    let scale_x = img.width.to_f64() / width.to_f64()
+    let scale_y = img.height.to_f64() / height.to_f64()
+    let y: u64 = 0
+    loop {
+        if y >= height { break }
+        let fy = clamp_f64((y.to_f64() + 0.5) * scale_y - 0.5, 0.0, (img.height - 1).to_f64())
+        let y0 = fy.to_u64()
+        let y1 = if y0 + 1 < img.height { y0 + 1 } else { y0 }
+        let ty = fy - y0.to_f64()
+        let x: u64 = 0
+        loop {
+            if x >= width { break }
+            let fx = clamp_f64((x.to_f64() + 0.5) * scale_x - 0.5, 0.0, (img.width - 1).to_f64())
+            let x0 = fx.to_u64()
+            let x1 = if x0 + 1 < img.width { x0 + 1 } else { x0 }
+            let tx = fx - x0.to_f64()
+            let p00 = px_at(img, x0, y0)
+            let p10 = px_at(img, x1, y0)
+            let p01 = px_at(img, x0, y1)
+            let p11 = px_at(img, x1, y1)
+            out.set(x, y, Pixel {
+                r: bilerp(p00.r, p10.r, p01.r, p11.r, tx, ty),
+                g: bilerp(p00.g, p10.g, p01.g, p11.g, tx, ty),
+                b: bilerp(p00.b, p10.b, p01.b, p11.b, tx, ty),
+                a: bilerp(p00.a, p10.a, p01.a, p11.a, tx, ty),
+            })
+            x = x + 1
+        }
+        y = y + 1
+    }
+    .Ok(out)
+}
+
+fn bilerp(v00: u64, v10: u64, v01: u64, v11: u64, tx: f64, ty: f64) -> u64 {
+    let top = v00.to_f64() * (1.0 - tx) + v10.to_f64() * tx
+    let bottom = v01.to_f64() * (1.0 - tx) + v11.to_f64() * tx
+    let v = top * (1.0 - ty) + bottom * ty
+    clamp255((v + 0.5).to_u64())
+}
+
+fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+pub fn Image.flip_horizontal(img: Image) -> Result<Image, str> {
+    if !img.is_valid() { return .Err("cannot flip an invalid image") }
+    let made = Image.new(img.width, img.height)
+    if made is .Err(msg) { return .Err(msg.clone()) }
+    let out = match made { .Ok(v) => v, .Err(_) => Image {} }
+    let y: u64 = 0
+    loop {
+        if y >= img.height { break }
+        let x: u64 = 0
+        loop {
+            if x >= img.width { break }
+            out.set(img.width - 1 - x, y, px_at(img, x, y))
+            x = x + 1
+        }
+        y = y + 1
+    }
+    .Ok(out)
+}
+
+pub fn Image.flip_vertical(img: Image) -> Result<Image, str> {
+    if !img.is_valid() { return .Err("cannot flip an invalid image") }
+    let made = Image.new(img.width, img.height)
+    if made is .Err(msg) { return .Err(msg.clone()) }
+    let out = match made { .Ok(v) => v, .Err(_) => Image {} }
+    let y: u64 = 0
+    loop {
+        if y >= img.height { break }
+        let x: u64 = 0
+        loop {
+            if x >= img.width { break }
+            out.set(x, img.height - 1 - y, px_at(img, x, y))
+            x = x + 1
+        }
+        y = y + 1
+    }
+    .Ok(out)
+}
+
+// ---------- colour ----------
+
+// Rec. 601 luma, integer arithmetic: Y = (299R + 587G + 114B) / 1000,
+// rounded. Alpha is preserved.
+pub fn Image.grayscale(img: Image) -> Result<Image, str> {
+    if !img.is_valid() { return .Err("cannot convert an invalid image") }
+    let out = Image { width: img.width, height: img.height, pixels: img.pixels.clone() }
+    let i: u64 = 0
+    loop {
+        if i >= out.pixels.len() { break }
+        let y = (299 * out.pixels[i].to_u64()
+            + 587 * out.pixels[i + 1].to_u64()
+            + 114 * out.pixels[i + 2].to_u64()
+            + 500) / 1000
+        out.pixels[i] = y.to_u8()
+        out.pixels[i + 1] = y.to_u8()
+        out.pixels[i + 2] = y.to_u8()
+        i = i + 4
+    }
+    .Ok(out)
+}
+
+pub fn Image.invert(img: Image) -> Result<Image, str> {
+    if !img.is_valid() { return .Err("cannot invert an invalid image") }
+    let out = Image { width: img.width, height: img.height, pixels: img.pixels.clone() }
+    let i: u64 = 0
+    loop {
+        if i >= out.pixels.len() { break }
+        out.pixels[i] = (255 - out.pixels[i].to_u64()).to_u8()
+        out.pixels[i + 1] = (255 - out.pixels[i + 1].to_u64()).to_u8()
+        out.pixels[i + 2] = (255 - out.pixels[i + 2].to_u64()).to_u8()
+        i = i + 4
+    }
+    .Ok(out)
+}
+
+// Box blur with the given radius (radius 1 averages each 3x3
+// neighbourhood). Edges clamp to the border pixel, alpha blurs
+// like every other channel, and radius 0 returns a copy. Two
+// separable passes keep the cost linear in the radius.
+pub fn Image.box_blur(img: Image, radius: u64) -> Result<Image, str> {
+    if !img.is_valid() { return .Err("cannot blur an invalid image") }
+    if radius == 0 {
+        return .Ok(Image { width: img.width, height: img.height, pixels: img.pixels.clone() })
+    }
+    let horizontal = blur_pass(img, radius, true)
+    if horizontal is .Err(msg) { return .Err(msg.clone()) }
+    let mid = match horizontal { .Ok(v) => v, .Err(_) => Image {} }
+    blur_pass(mid, radius, false)
+}
+
+fn blur_pass(img: Image, radius: u64, horizontal: bool) -> Result<Image, str> {
+    let made = Image.new(img.width, img.height)
+    if made is .Err(msg) { return .Err(msg.clone()) }
+    let out = match made { .Ok(v) => v, .Err(_) => Image {} }
+    let span = 2 * radius + 1
+    let y: u64 = 0
+    loop {
+        if y >= img.height { break }
+        let x: u64 = 0
+        loop {
+            if x >= img.width { break }
+            let sr: u64 = 0
+            let sg: u64 = 0
+            let sb: u64 = 0
+            let sa: u64 = 0
+            let k: u64 = 0
+            loop {
+                if k >= span { break }
+                let offset = k.to_i64() - radius.to_i64()
+                let sx = if horizontal { clamp_coord(x, offset, img.width) } else { x }
+                let sy = if horizontal { y } else { clamp_coord(y, offset, img.height) }
+                let p = px_at(img, sx, sy)
+                sr = sr + p.r
+                sg = sg + p.g
+                sb = sb + p.b
+                sa = sa + p.a
+                k = k + 1
+            }
+            let half = span / 2
+            out.set(x, y, Pixel {
+                r: (sr + half) / span,
+                g: (sg + half) / span,
+                b: (sb + half) / span,
+                a: (sa + half) / span,
+            })
+            x = x + 1
+        }
+        y = y + 1
+    }
+    .Ok(out)
+}
+
+fn clamp_coord(at: u64, offset: i64, limit: u64) -> u64 {
+    let v = at.to_i64() + offset
+    if v < 0 { 0 } else if v >= limit.to_i64() { limit - 1 } else { v.to_u64() }
+}

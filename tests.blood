@@ -1,0 +1,402 @@
+namespace bloodstack_image
+
+// Fixtures are generated in code (images built pixel by pixel,
+// then encoded) plus a few embedded byte strings produced by a
+// reference encoder: a zlib-compressed PNG using Sub and Paeth
+// row filters, palette and sub-byte greyscale PNGs, and a JPEG
+// header. That keeps the decoders honest against bytes this
+// package did not write itself.
+
+fn unwrap_img(move result: Result<Image, str>) -> Image {
+    assert result is .Ok(_)
+    match result { .Ok(v) => v, .Err(_) => Image {} }
+}
+
+fn unwrap_bytes(move result: Result<Vec<u8>, str>) -> Vec<u8> {
+    assert result is .Ok(_)
+    match result { .Ok(v) => v, .Err(_) => Vec.new<u8>() }
+}
+
+fn unwrap_meta(move result: Result<Metadata, str>) -> Metadata {
+    assert result is .Ok(_)
+    match result { .Ok(v) => v, .Err(_) => Metadata {} }
+}
+
+fn px(img: Image, x: u64, y: u64) -> Pixel {
+    img.get(x, y) ?? Pixel { r: 999, g: 999, b: 999, a: 999 }
+}
+
+fn assert_px(img: Image, x: u64, y: u64, r: u64, g: u64, b: u64, a: u64) {
+    let p = px(img, x, y)
+    assert p.r == r && p.g == g && p.b == b && p.a == a
+}
+
+fn unhex(hex: str) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i + 1 >= hex.len() { break }
+        out.push((digit(hex.byte(i)) * 16 + digit(hex.byte(i + 1))).to_u8())
+        i = i + 2
+    }
+    out
+}
+
+fn digit(b: u8) -> u64 {
+    if b >= 48 && b <= 57 { (b - 48).to_u64() }
+    else if b >= 97 && b <= 102 { (b - 87).to_u64() }
+    else { 0 }
+}
+
+// 4x3 image: r = x*60, g = y*100, b = 30, a = 255.
+fn gradient() -> Image {
+    let img = unwrap_img(Image.new(4, 3))
+    let y: u64 = 0
+    loop {
+        if y >= 3 { break }
+        let x: u64 = 0
+        loop {
+            if x >= 4 { break }
+            img.set(x, y, pixel(x * 60, y * 100, 30))
+            x = x + 1
+        }
+        y = y + 1
+    }
+    img
+}
+
+test "construction validates dimensions and byte count" {
+    assert Image.new(0, 4) is .Err(_)
+    assert Image.new(4, 0) is .Err(_)
+    assert Image.new(100000, 100000) is .Err(_)
+    let img = unwrap_img(Image.solid(2, 2, rgba(10, 20, 30, 40)))
+    assert img.is_valid()
+    assert img.pixel_count() == 4
+    assert_px(img, 1, 1, 10, 20, 30, 40)
+    assert Image.from_rgba(2, 1, Vec.filled<u8>(7, 0)) is .Err(_)
+    let wrapped = unwrap_img(Image.from_rgba(1, 1, unhex("ff800040")))
+    assert_px(wrapped, 0, 0, 255, 128, 0, 64)
+    assert pixel(300, 0, 0).r == 255
+}
+
+test "get and set respect bounds" {
+    let img = gradient()
+    assert img.get(4, 0) is .None
+    assert img.get(0, 3) is .None
+    assert !img.set(9, 9, pixel(1, 2, 3))
+    assert img.set(0, 0, pixel(1, 2, 3))
+    assert_px(img, 0, 0, 1, 2, 3, 255)
+}
+
+test "crop extracts a rectangle and rejects escapes" {
+    let img = gradient()
+    let part = unwrap_img(img.crop(1, 1, 2, 2))
+    assert part.width == 2 && part.height == 2
+    assert_px(part, 0, 0, 60, 100, 30, 255)
+    assert_px(part, 1, 1, 120, 200, 30, 255)
+    assert img.crop(3, 0, 2, 1) is .Err(_)
+    assert img.crop(0, 0, 0, 1) is .Err(_)
+    assert img.crop(0, 3, 1, 1) is .Err(_)
+}
+
+test "resize nearest down and up" {
+    let img = gradient()
+    let down = unwrap_img(img.resize_nearest(2, 1))
+    // Centres map to source x = 1 and 3, y = 1.
+    assert_px(down, 0, 0, 60, 100, 30, 255)
+    assert_px(down, 1, 0, 180, 100, 30, 255)
+    let one = unwrap_img(Image.solid(1, 1, pixel(7, 8, 9)))
+    let up = unwrap_img(one.resize_nearest(3, 2))
+    assert_px(up, 2, 1, 7, 8, 9, 255)
+    assert img.resize_nearest(0, 2) is .Err(_)
+}
+
+test "resize bilinear interpolates between centres" {
+    let img = unwrap_img(Image.new(2, 1))
+    img.set(0, 0, pixel(0, 0, 0))
+    img.set(1, 0, pixel(255, 255, 255))
+    let wide = unwrap_img(img.resize_bilinear(4, 1))
+    assert px(wide, 0, 0).r == 0
+    assert px(wide, 1, 0).r == 64
+    assert px(wide, 2, 0).r == 191
+    assert px(wide, 3, 0).r == 255
+    let same = unwrap_img(gradient().resize_bilinear(4, 3))
+    assert_px(same, 2, 1, 120, 100, 30, 255)
+    assert img.resize_bilinear(2, 0) is .Err(_)
+}
+
+test "grayscale uses rec601 luma and keeps alpha" {
+    let img = unwrap_img(Image.new(4, 1))
+    img.set(0, 0, rgba(255, 0, 0, 128))
+    img.set(1, 0, pixel(0, 255, 0))
+    img.set(2, 0, pixel(0, 0, 255))
+    img.set(3, 0, pixel(255, 255, 255))
+    let grey = unwrap_img(img.grayscale())
+    assert_px(grey, 0, 0, 76, 76, 76, 128)
+    assert px(grey, 1, 0).r == 150
+    assert px(grey, 2, 0).r == 29
+    assert px(grey, 3, 0).r == 255
+}
+
+test "invert and flips" {
+    let img = gradient()
+    let inv = unwrap_img(img.invert())
+    assert_px(inv, 0, 0, 255, 255, 225, 255)
+    let fh = unwrap_img(img.flip_horizontal())
+    assert_px(fh, 0, 0, 180, 0, 30, 255)
+    assert_px(fh, 3, 2, 0, 200, 30, 255)
+    let fv = unwrap_img(img.flip_vertical())
+    assert_px(fv, 0, 0, 0, 200, 30, 255)
+    assert_px(fv, 3, 2, 180, 0, 30, 255)
+}
+
+test "box blur spreads an impulse and leaves flat colour alone" {
+    let img = unwrap_img(Image.solid(3, 3, pixel(0, 0, 0)))
+    img.set(1, 1, pixel(255, 255, 255))
+    let soft = unwrap_img(img.box_blur(1))
+    assert px(soft, 1, 1).r == 28
+    assert px(soft, 0, 0).r == 28
+    assert px(soft, 2, 2).r == 28
+    let flat = unwrap_img(Image.solid(4, 4, pixel(90, 80, 70)))
+    let blurred = unwrap_img(flat.box_blur(2))
+    assert_px(blurred, 0, 0, 90, 80, 70, 255)
+    assert_px(blurred, 3, 3, 90, 80, 70, 255)
+    let copy = unwrap_img(img.box_blur(0))
+    assert px(copy, 1, 1).r == 255
+}
+
+test "ppm binary round trip drops alpha" {
+    let img = gradient()
+    let bytes = unwrap_bytes(encode_ppm(img))
+    let back = unwrap_img(decode_ppm(bytes))
+    assert back.width == 4 && back.height == 3
+    assert_px(back, 3, 2, 180, 200, 30, 255)
+    let meta = unwrap_meta(metadata(bytes))
+    assert meta.format == "ppm" && meta.width == 4 && meta.channels == 3
+}
+
+test "ppm ascii with comments and maxval scaling" {
+    let text = "P3\n# a comment\n2 1\n15\n15 0 0   0 7 15\n"
+    let img = unwrap_img(decode_ppm(std.bytes.of_str(text)))
+    assert_px(img, 0, 0, 255, 0, 0, 255)
+    // 7/15 scales to 119.
+    assert_px(img, 1, 0, 0, 119, 255, 255)
+    assert decode_ppm(std.bytes.of_str("P3 1 1 15 16 0 0")) is .Err(_)
+    assert decode_ppm(std.bytes.of_str("P6 2 2 255 abc")) is .Err(_)
+    assert decode_ppm(std.bytes.of_str("P9 1 1 255 x")) is .Err(_)
+}
+
+test "pgm encode and 16-bit ppm decode" {
+    let img = unwrap_img(Image.solid(2, 1, pixel(255, 0, 0)))
+    let pgm = unwrap_bytes(encode_pgm(img))
+    let back = unwrap_img(decode_ppm(pgm))
+    assert_px(back, 0, 0, 76, 76, 76, 255)
+    // P6, 1x1, maxval 65535, samples 65535 / 32768 / 0 big-endian.
+    let bytes = std.bytes.of_str("P6\n1 1\n65535\n")
+    bytes.push(255)
+    bytes.push(255)
+    bytes.push(128)
+    bytes.push(0)
+    bytes.push(0)
+    bytes.push(0)
+    let deep = unwrap_img(decode_ppm(bytes))
+    assert_px(deep, 0, 0, 255, 128, 0, 255)
+}
+
+test "bmp 24 round trip with row padding" {
+    let img = gradient()
+    // 4 wide needs no padding; crop to 3 wide to force pad bytes.
+    let odd = unwrap_img(img.crop(0, 0, 3, 3))
+    let bytes = unwrap_bytes(encode_bmp(odd))
+    assert bytes[0] == 66 && bytes[1] == 77
+    let back = unwrap_img(decode_bmp(bytes))
+    assert_px(back, 0, 0, 0, 0, 30, 255)
+    assert_px(back, 2, 2, 120, 200, 30, 255)
+    let meta = unwrap_meta(metadata(bytes))
+    assert meta.format == "bmp" && meta.width == 3 && meta.height == 3
+}
+
+test "bmp 32 keeps alpha" {
+    let img = unwrap_img(Image.solid(2, 2, rgba(10, 20, 30, 40)))
+    let back = unwrap_img(decode_bmp(unwrap_bytes(encode_bmp32(img))))
+    assert_px(back, 1, 1, 10, 20, 30, 40)
+}
+
+test "bmp 8-bit palette and compression rejection" {
+    // Hand-built 2x1 palette BMP: index 0 = red, index 1 = green,
+    // bottom-up single row with two pad bytes.
+    let data = Vec.new<u8>()
+    let header = unhex("424d3a040000000000003604000028000000020000000100000001000800000000000800000000000000000000000200000000000000")
+    let i: u64 = 0
+    loop {
+        if i >= header.len() { break }
+        data.push(header[i])
+        i = i + 1
+    }
+    // Palette: 256 BGRA entries; entry 0 red, entry 1 green.
+    let entry: u64 = 0
+    loop {
+        if entry >= 256 { break }
+        if entry == 0 {
+            data.push(0); data.push(0); data.push(255); data.push(0)
+        } else if entry == 1 {
+            data.push(0); data.push(255); data.push(0); data.push(0)
+        } else {
+            data.push(0); data.push(0); data.push(0); data.push(0)
+        }
+        entry = entry + 1
+    }
+    data.push(0)
+    data.push(1)
+    data.push(0)
+    data.push(0)
+    let img = unwrap_img(decode_bmp(data))
+    assert_px(img, 0, 0, 255, 0, 0, 255)
+    assert_px(img, 1, 0, 0, 255, 0, 255)
+    // Flip the compression field (offset 30) to BI_RLE8 = 1.
+    data[30] = 1
+    assert decode_bmp(data) is .Err(_)
+    assert decode_bmp(unhex("424d00")) is .Err(_)
+}
+
+test "png rgba and rgb round trips" {
+    let img = gradient()
+    img.set(0, 0, rgba(1, 2, 3, 4))
+    let png = unwrap_bytes(encode_png(img))
+    let back = unwrap_img(decode_png(png))
+    assert_px(back, 0, 0, 1, 2, 3, 4)
+    assert_px(back, 3, 2, 180, 200, 30, 255)
+    let rgb = unwrap_img(decode_png(unwrap_bytes(encode_png_rgb(img))))
+    assert_px(rgb, 0, 0, 1, 2, 3, 255)
+    let meta = unwrap_meta(png_metadata(png))
+    assert meta.format == "png" && meta.color == "rgba"
+    assert meta.bit_depth == 8 && meta.channels == 4 && !meta.interlaced
+    assert meta.parts.len() == 3
+}
+
+test "png text chunk round trip through metadata" {
+    let png = unwrap_bytes(encode_png_with_text(gradient(), "Title", "Gradient"))
+    let meta = unwrap_meta(metadata(png))
+    assert meta.text.len() == 1
+    assert meta.text[0].0 == "Title" && meta.text[0].1 == "Gradient"
+    assert encode_png_with_text(gradient(), "", "x") is .Err(_)
+}
+
+test "png reference fixture with sub and paeth filters" {
+    // 3x2 RGB written by a reference encoder: row 0 Sub-filtered,
+    // row 1 Paeth-filtered, zlib level 9, plus a tEXt chunk.
+    let png = unhex("89504e470d0a1a0a0000000d49484452000000030000000208020000001216f14d0000000d744558745469746c650046697874757265808f8b10000000184944415478da63fccfc0c008c62cdc22721ac6727201d10032d00484895e4ea10000000049454e44ae426082")
+    let img = unwrap_img(decode_png(png))
+    assert_px(img, 0, 0, 255, 0, 0, 255)
+    assert_px(img, 1, 0, 0, 255, 0, 255)
+    assert_px(img, 2, 0, 0, 0, 255, 255)
+    assert_px(img, 0, 1, 10, 20, 30, 255)
+    assert_px(img, 1, 1, 40, 50, 60, 255)
+    assert_px(img, 2, 1, 70, 80, 90, 255)
+    let meta = unwrap_meta(metadata(png))
+    assert meta.text.len() == 1 && meta.text[0].1 == "Fixture"
+}
+
+test "png palette, sub-byte grey and 16-bit grey fixtures" {
+    let palette = unwrap_img(decode_png(unhex(
+        "89504e470d0a1a0a0000000d4948445200000002000000010803000000c3fc8fb800000006504c5445ff000000ff00d287ef710000000174524e5380ad5e5b460000000b49444154789c636060040000040002bf7a3f4a0000000049454e44ae426082")))
+    assert_px(palette, 0, 0, 255, 0, 0, 128)
+    assert_px(palette, 1, 0, 0, 255, 0, 255)
+
+    let grey1 = unwrap_img(decode_png(unhex(
+        "89504e470d0a1a0a0000000d4948445200000008000000010100000000cb7bd2ee0000000a49444154789c63d8040000b400b32418b7a20000000049454e44ae426082")))
+    // Pattern 10110010 across eight pixels.
+    assert px(grey1, 0, 0).r == 255
+    assert px(grey1, 1, 0).r == 0
+    assert px(grey1, 2, 0).r == 255
+    assert px(grey1, 3, 0).r == 255
+    assert px(grey1, 4, 0).r == 0
+    assert px(grey1, 6, 0).r == 255
+    assert px(grey1, 7, 0).r == 0
+
+    let grey16 = unwrap_img(decode_png(unhex(
+        "89504e470d0a1a0a0000000d49484452000000010000000110000000006aee47160000000b49444154789c6368600000010300813e4cc5930000000049454e44ae426082")))
+    assert px(grey16, 0, 0).r == 128
+}
+
+test "png corruption and interlace are errors" {
+    let png = unwrap_bytes(encode_png(gradient()))
+    let broken = png.clone()
+    broken[broken.len() - 1] = broken[broken.len() - 1] ^ 255
+    assert decode_png(broken) is .Err(_)
+    assert decode_png(unhex("89504e47")) is .Err(_)
+    // Set the interlace byte (offset 28) and repair the IHDR CRC.
+    let interlaced = png.clone()
+    interlaced[28] = 1
+    let crc = crc32(interlaced.slice(12, 29))
+    interlaced[29] = ((crc >> 24) & 255).to_u8()
+    interlaced[30] = ((crc >> 16) & 255).to_u8()
+    interlaced[31] = ((crc >> 8) & 255).to_u8()
+    interlaced[32] = (crc & 255).to_u8()
+    assert decode_png(interlaced) is .Err(_)
+    let meta = unwrap_meta(png_metadata(interlaced))
+    assert meta.interlaced
+}
+
+test "jpeg metadata dimensions density and progressive flag" {
+    let jpeg = unhex("ffd8ffe000104a46494600010101004800480000ffc000110801e0028003012200021101031101ffd9")
+    let meta = unwrap_meta(jpeg_metadata(jpeg))
+    assert meta.format == "jpeg"
+    assert meta.width == 640 && meta.height == 480
+    assert meta.bit_depth == 8 && meta.channels == 3 && meta.color == "ycbcr"
+    assert meta.density_x == 72 && meta.density_y == 72
+    assert meta.density_unit == "dpi"
+    assert !meta.progressive
+    assert meta.parts.len() == 4
+    // SOF0 (ffc0) becomes SOF2 (ffc2): progressive.
+    let prog = jpeg.clone()
+    let i: u64 = 0
+    loop {
+        if i + 1 >= prog.len() { break }
+        if prog[i] == 255 && prog[i + 1] == 192 { prog[i + 1] = 194 }
+        i = i + 1
+    }
+    assert unwrap_meta(jpeg_metadata(prog)).progressive
+    assert jpeg_metadata(unhex("ffd8ffd9")) is .Err(_)
+    assert decode(jpeg) is .Err(_)
+}
+
+test "jpeg exif orientation" {
+    // SOI, APP1 Exif (little-endian TIFF, IFD0 with orientation=6),
+    // SOF0 16x8, EOI.
+    let jpeg = unhex("ffd8ffe1002245786966000049492a0008000000010012010300010000000600000000000000ffc0000b080010000801011100ffd9")
+    let meta = unwrap_meta(jpeg_metadata(jpeg))
+    assert meta.width == 8 && meta.height == 16
+    assert meta.orientation == 6
+    assert meta.channels == 1 && meta.color == "greyscale"
+}
+
+test "metadata sniffing across formats" {
+    let gif = unhex("47494638396110000800f00000000000ffffff")
+    let meta = unwrap_meta(metadata(gif))
+    assert meta.format == "gif" && meta.width == 16 && meta.height == 8
+    assert format_name(gif) == "gif"
+    assert metadata(unhex("00112233")) is .Err(_)
+    assert format_name(unhex("00112233")) == ""
+    assert decode(unhex("00112233")) is .Err(_)
+}
+
+test "decode dispatches by header" {
+    let img = gradient()
+    let via_png = unwrap_img(decode(unwrap_bytes(encode_png(img))))
+    let via_bmp = unwrap_img(decode(unwrap_bytes(encode_bmp(img))))
+    let via_ppm = unwrap_img(decode(unwrap_bytes(encode_ppm(img))))
+    assert_px(via_png, 2, 1, 120, 100, 30, 255)
+    assert_px(via_bmp, 2, 1, 120, 100, 30, 255)
+    assert_px(via_ppm, 2, 1, 120, 100, 30, 255)
+}
+
+test "transforms compose" {
+    let img = gradient()
+    let thumb = unwrap_img(unwrap_img(img.crop(0, 0, 4, 2)).resize_bilinear(2, 1))
+    let grey = unwrap_img(thumb.grayscale())
+    let p = px(grey, 0, 0)
+    assert p.r == p.g && p.g == p.b
+    let png = unwrap_bytes(encode_png(grey))
+    assert unwrap_img(decode(png)).width == 2
+}

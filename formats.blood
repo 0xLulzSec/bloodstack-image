@@ -1,0 +1,1181 @@
+namespace bloodstack_image
+
+// Codecs and metadata readers. Decoders take bytes and return an
+// RGBA Image or a descriptive error; nothing panics on hostile
+// input, and every length from a header is checked before use.
+
+// ---------- byte helpers ----------
+
+fn rd_u16le(d: Vec<u8>, at: u64) -> u64 {
+    d[at].to_u64() | (d[at + 1].to_u64() << 8)
+}
+
+fn rd_u16be(d: Vec<u8>, at: u64) -> u64 {
+    (d[at].to_u64() << 8) | d[at + 1].to_u64()
+}
+
+fn rd_u32le(d: Vec<u8>, at: u64) -> u64 {
+    d[at].to_u64() | (d[at + 1].to_u64() << 8)
+        | (d[at + 2].to_u64() << 16) | (d[at + 3].to_u64() << 24)
+}
+
+fn rd_u32be(d: Vec<u8>, at: u64) -> u64 {
+    (d[at].to_u64() << 24) | (d[at + 1].to_u64() << 16)
+        | (d[at + 2].to_u64() << 8) | d[at + 3].to_u64()
+}
+
+fn rd_i32le(d: Vec<u8>, at: u64) -> i64 {
+    let v = rd_u32le(d, at)
+    if v >= 2147483648 { v.to_i64() - 4294967296 } else { v.to_i64() }
+}
+
+fn put_u16le(mut out: Vec<u8>, v: u64) {
+    out.push((v & 255).to_u8())
+    out.push(((v >> 8) & 255).to_u8())
+}
+
+fn put_u32le(mut out: Vec<u8>, v: u64) {
+    out.push((v & 255).to_u8())
+    out.push(((v >> 8) & 255).to_u8())
+    out.push(((v >> 16) & 255).to_u8())
+    out.push(((v >> 24) & 255).to_u8())
+}
+
+fn put_u32be(mut out: Vec<u8>, v: u64) {
+    out.push(((v >> 24) & 255).to_u8())
+    out.push(((v >> 16) & 255).to_u8())
+    out.push(((v >> 8) & 255).to_u8())
+    out.push((v & 255).to_u8())
+}
+
+fn bytes_to_str(d: Vec<u8>, from: u64, to: u64) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i = from
+    loop {
+        if i >= to || i >= d.len() { break }
+        buf.push_byte(d[i])
+        i = i + 1
+    }
+    // Latin-1-ish text fields: keep printable ASCII, mark the rest.
+    let clean = std.bytes.Bytes.new()
+    let j: u64 = 0
+    let raw = buf.into_vec()
+    loop {
+        if j >= raw.len() { break }
+        let b = raw[j]
+        if b >= 32 && b < 127 { clean.push_byte(b) } else { clean.push_byte(63) }
+        j = j + 1
+    }
+    clean.to_str() ?? ""
+}
+
+// ---------- PPM / PGM (Netpbm) ----------
+
+// Decode P6/P3 (colour) and P5/P2 (greyscale). Header comments
+// (# to end of line) are honoured anywhere whitespace may appear,
+// maxval may be 1..65535, and samples scale to 8 bits. Binary
+// rasters use one byte per sample below maxval 256 and two
+// big-endian bytes above it.
+pub fn decode_ppm(data: Vec<u8>) -> Result<Image, str> {
+    if data.len() < 2 || data[0] != 80 {
+        return .Err("not a Netpbm image: bad magic")
+    }
+    let kind = data[1]
+    if kind != 54 && kind != 51 && kind != 53 && kind != 50 {
+        return .Err("unsupported Netpbm type P${(kind - 48).to_u64()} (supported: P6, P3, P5, P2)")
+    }
+    let colour = kind == 54 || kind == 51
+    let binary = kind == 54 || kind == 53
+    let channels: u64 = if colour { 3 } else { 1 }
+
+    let pos: u64 = 2
+    let width_r = ppm_token(data, pos)
+    if width_r is .Err(msg) { return .Err(msg.clone()) }
+    let width_tok: (str, u64) = match width_r { .Ok(v) => v, .Err(_) => ("", 0) }
+    let height_r = ppm_token(data, width_tok.1)
+    if height_r is .Err(msg) { return .Err(msg.clone()) }
+    let height_tok: (str, u64) = match height_r { .Ok(v) => v, .Err(_) => ("", 0) }
+    let max_r = ppm_token(data, height_tok.1)
+    if max_r is .Err(msg) { return .Err(msg.clone()) }
+    let max_tok: (str, u64) = match max_r { .Ok(v) => v, .Err(_) => ("", 0) }
+
+    let width = parse_header_u64(width_tok.0)
+    let height = parse_header_u64(height_tok.0)
+    let maxval = parse_header_u64(max_tok.0)
+    if width is .None || height is .None || maxval is .None {
+        return .Err("malformed Netpbm header")
+    }
+    let w = width ?? 0
+    let h = height ?? 0
+    let maxv = maxval ?? 0
+    if maxv == 0 || maxv > 65535 {
+        return .Err("Netpbm maxval ${maxv} is outside 1..65535")
+    }
+    let made = Image.new(w, h)
+    if made is .Err(msg) { return .Err(msg.clone()) }
+    let img = match made { .Ok(v) => v, .Err(_) => Image {} }
+    let samples = w * h * channels
+
+    if binary {
+        // Exactly one whitespace byte separates header and raster.
+        let start = max_tok.1 + 1
+        if start > data.len() {
+            return .Err("truncated Netpbm raster")
+        }
+        let bytes_per: u64 = if maxv < 256 { 1 } else { 2 }
+        if data.len() - start < samples * bytes_per {
+            return .Err("truncated Netpbm raster: need ${samples * bytes_per} bytes, have ${data.len() - start}")
+        }
+        let i: u64 = 0
+        loop {
+            if i >= samples { break }
+            let at = start + i * bytes_per
+            let raw = if bytes_per == 1 { data[at].to_u64() } else { rd_u16be(data, at) }
+            ppm_store(mut img, i, channels, scale_sample(raw, maxv))
+            i = i + 1
+        }
+    } else {
+        let at = max_tok.1
+        let i: u64 = 0
+        loop {
+            if i >= samples { break }
+            let tok_r = ppm_token(data, at)
+            if tok_r is .Err(msg) {
+                return .Err("truncated Netpbm ASCII raster at sample ${i}: ${msg}")
+            }
+            let tok: (str, u64) = match tok_r { .Ok(v) => v, .Err(_) => ("", at) }
+            let value = parse_header_u64(tok.0)
+            if value is .None {
+                return .Err("bad Netpbm ASCII sample '${tok.0}'")
+            }
+            let raw = value ?? 0
+            if raw > maxv {
+                return .Err("Netpbm sample ${raw} exceeds maxval ${maxv}")
+            }
+            ppm_store(mut img, i, channels, scale_sample(raw, maxv))
+            at = tok.1
+            i = i + 1
+        }
+    }
+    .Ok(img)
+}
+
+fn ppm_store(mut img: Image, sample_index: u64, channels: u64, value: u64) {
+    if channels == 3 {
+        let px = sample_index / 3
+        let ch = sample_index % 3
+        img.pixels[px * 4 + ch] = value.to_u8()
+        img.pixels[px * 4 + 3] = 255
+    } else {
+        img.pixels[sample_index * 4] = value.to_u8()
+        img.pixels[sample_index * 4 + 1] = value.to_u8()
+        img.pixels[sample_index * 4 + 2] = value.to_u8()
+        img.pixels[sample_index * 4 + 3] = 255
+    }
+}
+
+fn scale_sample(raw: u64, maxval: u64) -> u64 {
+    if maxval == 255 { raw } else { (raw * 255 + maxval / 2) / maxval }
+}
+
+// Next header token and the offset just past it, skipping
+// whitespace and #-comments.
+fn ppm_token(data: Vec<u8>, from: u64) -> Result<(str, u64), str> {
+    let i = from
+    loop {
+        if i >= data.len() { return .Err("unexpected end of Netpbm header") }
+        let b = data[i]
+        if b == 35 {
+            loop {
+                if i >= data.len() || data[i] == 10 { break }
+                i = i + 1
+            }
+        } else if b == 32 || b == 9 || b == 10 || b == 13 {
+            i = i + 1
+        } else {
+            break
+        }
+    }
+    let start = i
+    loop {
+        if i >= data.len() { break }
+        let b = data[i]
+        if b == 32 || b == 9 || b == 10 || b == 13 || b == 35 { break }
+        i = i + 1
+    }
+    if start == i { return .Err("unexpected end of Netpbm header") }
+    .Ok((bytes_to_str(data, start, i), i))
+}
+
+fn parse_header_u64(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    let value: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b < 48 || b > 57 { return .None }
+        value = value * 10 + (b - 48).to_u64()
+        if value > 1000000000 { return .None }
+        i = i + 1
+    }
+    .Some(value)
+}
+
+// Binary P6. Alpha has no place in PPM and is dropped.
+pub fn encode_ppm(img: Image) -> Result<Vec<u8>, str> {
+    if !img.is_valid() { return .Err("cannot encode an invalid image as PPM") }
+    let out = Vec.new<u8>()
+    let header = "P6\n${img.width} ${img.height}\n255\n"
+    let i: u64 = 0
+    loop {
+        if i >= header.len() { break }
+        out.push(header.byte(i))
+        i = i + 1
+    }
+    let p: u64 = 0
+    loop {
+        if p >= img.pixels.len() { break }
+        out.push(img.pixels[p])
+        out.push(img.pixels[p + 1])
+        out.push(img.pixels[p + 2])
+        p = p + 4
+    }
+    .Ok(out)
+}
+
+// Binary P5 greyscale (Rec. 601 luma).
+pub fn encode_pgm(img: Image) -> Result<Vec<u8>, str> {
+    let grey_r = img.grayscale()
+    if grey_r is .Err(msg) { return .Err(msg.clone()) }
+    let grey = match grey_r { .Ok(v) => v, .Err(_) => Image {} }
+    let out = Vec.new<u8>()
+    let header = "P5\n${grey.width} ${grey.height}\n255\n"
+    let i: u64 = 0
+    loop {
+        if i >= header.len() { break }
+        out.push(header.byte(i))
+        i = i + 1
+    }
+    let p: u64 = 0
+    loop {
+        if p >= grey.pixels.len() { break }
+        out.push(grey.pixels[p])
+        p = p + 4
+    }
+    .Ok(out)
+}
+
+// ---------- BMP ----------
+
+// Decode uncompressed BMP (BI_RGB) at 8 bits per pixel with a
+// palette, or 24/32 bits per pixel direct colour. Both bottom-up
+// and top-down row orders work. RLE-compressed and bitfield BMPs
+// return an error naming the compression value.
+pub fn decode_bmp(data: Vec<u8>) -> Result<Image, str> {
+    if data.len() < 54 || data[0] != 66 || data[1] != 77 {
+        return .Err("not a BMP image: bad magic or truncated header")
+    }
+    let data_offset = rd_u32le(data, 10)
+    let dib_size = rd_u32le(data, 14)
+    if dib_size < 40 {
+        return .Err("unsupported BMP DIB header size ${dib_size} (need BITMAPINFOHEADER or later)")
+    }
+    if 14 + dib_size > data.len() {
+        return .Err("truncated BMP DIB header")
+    }
+    let width_signed = rd_i32le(data, 18)
+    let height_signed = rd_i32le(data, 22)
+    let planes = rd_u16le(data, 26)
+    let bpp = rd_u16le(data, 28)
+    let compression = rd_u32le(data, 30)
+    if planes != 1 {
+        return .Err("BMP plane count ${planes} is not 1")
+    }
+    if compression != 0 {
+        return .Err("unsupported BMP compression ${compression} (only uncompressed BI_RGB)")
+    }
+    if bpp != 8 && bpp != 24 && bpp != 32 {
+        return .Err("unsupported BMP depth ${bpp} bits per pixel (supported: 8 palette, 24, 32)")
+    }
+    if width_signed <= 0 || height_signed == 0 {
+        return .Err("BMP dimensions ${width_signed}x${height_signed} are not usable")
+    }
+    let top_down = height_signed < 0
+    let w = width_signed.to_u64()
+    let h = if top_down { (-height_signed).to_u64() } else { height_signed.to_u64() }
+    let made = Image.new(w, h)
+    if made is .Err(msg) { return .Err(msg.clone()) }
+    let img = match made { .Ok(v) => v, .Err(_) => Image {} }
+
+    // Palette for 8bpp sits right after the DIB header.
+    let palette_at = 14 + dib_size
+    let palette_count = if bpp == 8 {
+        let declared = rd_u32le(data, 46)
+        if declared == 0 || declared > 256 { 256 } else { declared }
+    } else {
+        0
+    }
+    if bpp == 8 && palette_at + palette_count * 4 > data.len() {
+        return .Err("truncated BMP palette")
+    }
+
+    let stride = ((bpp * w + 31) / 32) * 4
+    if data_offset > data.len() || stride * h > data.len() - data_offset {
+        return .Err("truncated BMP pixel data")
+    }
+    let row: u64 = 0
+    loop {
+        if row >= h { break }
+        let src_row = if top_down { row } else { h - 1 - row }
+        let row_at = data_offset + src_row * stride
+        let x: u64 = 0
+        loop {
+            if x >= w { break }
+            if bpp == 24 {
+                let at = row_at + x * 3
+                img.set(x, row, Pixel {
+                    r: data[at + 2].to_u64(),
+                    g: data[at + 1].to_u64(),
+                    b: data[at].to_u64(),
+                    a: 255,
+                })
+            } else if bpp == 32 {
+                let at = row_at + x * 4
+                img.set(x, row, Pixel {
+                    r: data[at + 2].to_u64(),
+                    g: data[at + 1].to_u64(),
+                    b: data[at].to_u64(),
+                    a: data[at + 3].to_u64(),
+                })
+            } else {
+                let index = data[row_at + x].to_u64()
+                if index >= palette_count {
+                    return .Err("BMP palette index ${index} exceeds ${palette_count} palette entries")
+                }
+                let at = palette_at + index * 4
+                img.set(x, row, Pixel {
+                    r: data[at + 2].to_u64(),
+                    g: data[at + 1].to_u64(),
+                    b: data[at].to_u64(),
+                    a: 255,
+                })
+            }
+            x = x + 1
+        }
+        row = row + 1
+    }
+    .Ok(img)
+}
+
+// 24-bit BMP, bottom-up. Alpha is dropped.
+pub fn encode_bmp(img: Image) -> Result<Vec<u8>, str> {
+    encode_bmp_depth(img, 24)
+}
+
+// 32-bit BMP, bottom-up, alpha byte preserved.
+pub fn encode_bmp32(img: Image) -> Result<Vec<u8>, str> {
+    encode_bmp_depth(img, 32)
+}
+
+fn encode_bmp_depth(img: Image, bpp: u64) -> Result<Vec<u8>, str> {
+    if !img.is_valid() { return .Err("cannot encode an invalid image as BMP") }
+    let bytes_per = bpp / 8
+    let stride = ((bpp * img.width + 31) / 32) * 4
+    let pixel_bytes = stride * img.height
+    let file_size = 54 + pixel_bytes
+    let out = Vec.new<u8>()
+    out.push(66)
+    out.push(77)
+    put_u32le(mut out, file_size)
+    put_u32le(mut out, 0)
+    put_u32le(mut out, 54)
+    put_u32le(mut out, 40)
+    put_u32le(mut out, img.width)
+    put_u32le(mut out, img.height)
+    put_u16le(mut out, 1)
+    put_u16le(mut out, bpp)
+    put_u32le(mut out, 0)
+    put_u32le(mut out, pixel_bytes)
+    put_u32le(mut out, 2835)
+    put_u32le(mut out, 2835)
+    put_u32le(mut out, 0)
+    put_u32le(mut out, 0)
+    let row: u64 = 0
+    loop {
+        if row >= img.height { break }
+        let src_row = img.height - 1 - row
+        let x: u64 = 0
+        loop {
+            if x >= img.width { break }
+            let p = px_at(img, x, src_row)
+            out.push(p.b.to_u8())
+            out.push(p.g.to_u8())
+            out.push(p.r.to_u8())
+            if bytes_per == 4 { out.push(p.a.to_u8()) }
+            x = x + 1
+        }
+        let written = img.width * bytes_per
+        let pad: u64 = 0
+        loop {
+            if written + pad >= stride { break }
+            out.push(0)
+            pad = pad + 1
+        }
+        row = row + 1
+    }
+    .Ok(out)
+}
+
+// ---------- PNG ----------
+
+pub fn crc32(data: Vec<u8>) -> u64 {
+    crc32_range(data, 0, data.len())
+}
+
+fn crc32_range(data: Vec<u8>, from: u64, to: u64) -> u64 {
+    let crc: u64 = 4294967295
+    let i = from
+    loop {
+        if i >= to { break }
+        crc = crc ^ data[i].to_u64()
+        let bit: u64 = 0
+        loop {
+            if bit >= 8 { break }
+            if crc & 1 == 1 {
+                crc = (crc >> 1) ^ 3988292384
+            } else {
+                crc = crc >> 1
+            }
+            bit = bit + 1
+        }
+        i = i + 1
+    }
+    crc ^ 4294967295
+}
+
+fn png_channels(color_type: u64) -> u64 {
+    if color_type == 0 { 1 }
+    else if color_type == 2 { 3 }
+    else if color_type == 3 { 1 }
+    else if color_type == 4 { 2 }
+    else if color_type == 6 { 4 }
+    else { 0 }
+}
+
+fn png_color_name(color_type: u64) -> str {
+    if color_type == 0 { "greyscale" }
+    else if color_type == 2 { "rgb" }
+    else if color_type == 3 { "palette" }
+    else if color_type == 4 { "greyscale-alpha" }
+    else if color_type == 6 { "rgba" }
+    else { "unknown-${color_type}" }
+}
+
+fn is_png(data: Vec<u8>) -> bool {
+    data.len() >= 8
+        && data[0] == 137 && data[1] == 80 && data[2] == 78 && data[3] == 71
+        && data[4] == 13 && data[5] == 10 && data[6] == 26 && data[7] == 10
+}
+
+// Decode PNG: colour types 0 (greyscale), 2 (RGB), 3 (palette),
+// 4 (greyscale+alpha) and 6 (RGBA); bit depths 1/2/4/8 for
+// greyscale and palette, 8/16 for the rest (16-bit samples keep
+// their high byte). All five row filters and tRNS transparency
+// are honoured, chunk CRCs are verified, and the zlib stream is
+// inflated with the standard library. Interlaced (Adam7) images
+// return an error rather than a partial picture.
+pub fn decode_png(data: Vec<u8>) -> Result<Image, str> {
+    if !is_png(data) {
+        return .Err("not a PNG image: bad signature")
+    }
+    let width: u64 = 0
+    let height: u64 = 0
+    let bit_depth: u64 = 0
+    let color_type: u64 = 0
+    let interlace: u64 = 0
+    let seen_ihdr = false
+    let seen_iend = false
+    let palette = Vec.new<u8>()
+    let trns = Vec.new<u8>()
+    let idat = Vec.new<u8>()
+    let pos: u64 = 8
+    loop {
+        if pos + 8 > data.len() { break }
+        let length = rd_u32be(data, pos)
+        let name = bytes_to_str(data, pos + 4, pos + 8)
+        if length > 2147483647 || pos + 12 + length > data.len() {
+            return .Err("truncated PNG chunk ${name}")
+        }
+        let body_at = pos + 8
+        let stored_crc = rd_u32be(data, body_at + length)
+        if crc32_range(data, pos + 4, body_at + length) != stored_crc {
+            return .Err("PNG chunk ${name} fails its CRC check")
+        }
+        if name == "IHDR" {
+            if length != 13 { return .Err("PNG IHDR length ${length} is not 13") }
+            width = rd_u32be(data, body_at)
+            height = rd_u32be(data, body_at + 4)
+            bit_depth = data[body_at + 8].to_u64()
+            color_type = data[body_at + 9].to_u64()
+            let compression = data[body_at + 10].to_u64()
+            let filter_method = data[body_at + 11].to_u64()
+            interlace = data[body_at + 12].to_u64()
+            if compression != 0 || filter_method != 0 {
+                return .Err("unsupported PNG compression/filter method ${compression}/${filter_method}")
+            }
+            seen_ihdr = true
+        } else if name == "PLTE" {
+            let i: u64 = 0
+            loop {
+                if i >= length { break }
+                palette.push(data[body_at + i])
+                i = i + 1
+            }
+        } else if name == "tRNS" {
+            let i: u64 = 0
+            loop {
+                if i >= length { break }
+                trns.push(data[body_at + i])
+                i = i + 1
+            }
+        } else if name == "IDAT" {
+            let i: u64 = 0
+            loop {
+                if i >= length { break }
+                idat.push(data[body_at + i])
+                i = i + 1
+            }
+        } else if name == "IEND" {
+            seen_iend = true
+            break
+        }
+        pos = body_at + length + 4
+    }
+    if !seen_ihdr {
+        return .Err("PNG has no IHDR chunk")
+    }
+    if !seen_iend {
+        return .Err("PNG has no IEND chunk")
+    }
+    if interlace == 1 {
+        return .Err("interlaced (Adam7) PNG decoding is not supported")
+    }
+    if interlace != 0 {
+        return .Err("unknown PNG interlace method ${interlace}")
+    }
+    let channels = png_channels(color_type)
+    if channels == 0 {
+        return .Err("unknown PNG colour type ${color_type}")
+    }
+    let depth_ok = if color_type == 0 || color_type == 3 {
+        bit_depth == 1 || bit_depth == 2 || bit_depth == 4 || bit_depth == 8
+            || (color_type == 0 && bit_depth == 16)
+    } else {
+        bit_depth == 8 || bit_depth == 16
+    }
+    if !depth_ok {
+        return .Err("unsupported PNG bit depth ${bit_depth} for colour type ${color_type} (${png_color_name(color_type)})")
+    }
+    if color_type == 3 && (palette.is_empty() || palette.len() % 3 != 0) {
+        return .Err("palette PNG has no usable PLTE chunk")
+    }
+    let made = Image.new(width, height)
+    if made is .Err(msg) { return .Err(msg.clone()) }
+    let img = match made { .Ok(v) => v, .Err(_) => Image {} }
+
+    let inflated = try std.compress.deflate.inflate_zlib(
+        idat, std.compress.deflate.Options.default())
+    let raw = match inflated {
+        .Ok(v) => v,
+        .Err(_) => return .Err("PNG IDAT zlib stream does not inflate"),
+    }
+
+    let bits_per_pixel = channels * bit_depth
+    let row_bytes = (width * bits_per_pixel + 7) / 8
+    let filter_bpp = if bits_per_pixel >= 8 { bits_per_pixel / 8 } else { 1 }
+    if raw.len() < height * (row_bytes + 1) {
+        return .Err("PNG pixel data is truncated: need ${height * (row_bytes + 1)} bytes, have ${raw.len()}")
+    }
+
+    // Unfilter in place into a clean raster.
+    let raster = Vec.filled<u8>(height * row_bytes, 0)
+    let y: u64 = 0
+    loop {
+        if y >= height { break }
+        let filter = raw[y * (row_bytes + 1)].to_u64()
+        if filter > 4 {
+            return .Err("unknown PNG row filter ${filter} on row ${y}")
+        }
+        let i: u64 = 0
+        loop {
+            if i >= row_bytes { break }
+            let value = raw[y * (row_bytes + 1) + 1 + i].to_u64()
+            let left = if i >= filter_bpp {
+                raster[y * row_bytes + i - filter_bpp].to_u64()
+            } else { 0 }
+            let up = if y > 0 { raster[(y - 1) * row_bytes + i].to_u64() } else { 0 }
+            let up_left = if y > 0 && i >= filter_bpp {
+                raster[(y - 1) * row_bytes + i - filter_bpp].to_u64()
+            } else { 0 }
+            let predictor = if filter == 0 { 0 }
+                else if filter == 1 { left }
+                else if filter == 2 { up }
+                else if filter == 3 { (left + up) / 2 }
+                else { paeth(left, up, up_left) }
+            raster[y * row_bytes + i] = ((value + predictor) & 255).to_u8()
+            i = i + 1
+        }
+        y = y + 1
+    }
+
+    // Expand samples to RGBA.
+    let max_sample = (1 << bit_depth) - 1
+    let py: u64 = 0
+    loop {
+        if py >= height { break }
+        let px: u64 = 0
+        loop {
+            if px >= width { break }
+            let s0 = png_sample(raster, row_bytes, py, px, 0, channels, bit_depth)
+            let pixel = if color_type == 0 {
+                let grey = scale_sample(s0, max_sample)
+                let alpha = if trns.len() >= 2 && s0 == rd_u16be(trns, 0) { 0 } else { 255 }
+                Pixel { r: grey, g: grey, b: grey, a: alpha }
+            } else if color_type == 3 {
+                if s0 * 3 + 2 >= palette.len() {
+                    return .Err("PNG palette index ${s0} exceeds ${palette.len() / 3} palette entries")
+                }
+                let alpha = if s0 < trns.len() { trns[s0].to_u64() } else { 255 }
+                Pixel {
+                    r: palette[s0 * 3].to_u64(),
+                    g: palette[s0 * 3 + 1].to_u64(),
+                    b: palette[s0 * 3 + 2].to_u64(),
+                    a: alpha,
+                }
+            } else if color_type == 2 {
+                let s1 = png_sample(raster, row_bytes, py, px, 1, channels, bit_depth)
+                let s2 = png_sample(raster, row_bytes, py, px, 2, channels, bit_depth)
+                let transparent = trns.len() >= 6
+                    && s0 == rd_u16be(trns, 0)
+                    && s1 == rd_u16be(trns, 2)
+                    && s2 == rd_u16be(trns, 4)
+                Pixel {
+                    r: scale_sample(s0, max_sample),
+                    g: scale_sample(s1, max_sample),
+                    b: scale_sample(s2, max_sample),
+                    a: if transparent { 0 } else { 255 },
+                }
+            } else if color_type == 4 {
+                let s1 = png_sample(raster, row_bytes, py, px, 1, channels, bit_depth)
+                let grey = scale_sample(s0, max_sample)
+                Pixel { r: grey, g: grey, b: grey, a: scale_sample(s1, max_sample) }
+            } else {
+                let s1 = png_sample(raster, row_bytes, py, px, 1, channels, bit_depth)
+                let s2 = png_sample(raster, row_bytes, py, px, 2, channels, bit_depth)
+                let s3 = png_sample(raster, row_bytes, py, px, 3, channels, bit_depth)
+                Pixel {
+                    r: scale_sample(s0, max_sample),
+                    g: scale_sample(s1, max_sample),
+                    b: scale_sample(s2, max_sample),
+                    a: scale_sample(s3, max_sample),
+                }
+            }
+            img.set(px, py, pixel)
+            px = px + 1
+        }
+        py = py + 1
+    }
+    .Ok(img)
+}
+
+fn png_sample(raster: Vec<u8>, row_bytes: u64, y: u64, x: u64, channel: u64,
+              channels: u64, bit_depth: u64) -> u64 {
+    let bit_at = y * row_bytes * 8 + (x * channels + channel) * bit_depth
+    sample_bits(raster, bit_at, bit_depth)
+}
+
+fn sample_bits(raster: Vec<u8>, bit_at: u64, bit_depth: u64) -> u64 {
+    if bit_depth == 8 {
+        raster[bit_at / 8].to_u64()
+    } else if bit_depth == 16 {
+        rd_u16be(raster, bit_at / 8)
+    } else {
+        let byte = raster[bit_at / 8].to_u64()
+        let shift = 8 - bit_depth - (bit_at % 8)
+        (byte >> shift) & ((1 << bit_depth) - 1)
+    }
+}
+
+fn paeth(a: u64, b: u64, c: u64) -> u64 {
+    let p = a.to_i64() + b.to_i64() - c.to_i64()
+    let pa = abs_i64(p - a.to_i64())
+    let pb = abs_i64(p - b.to_i64())
+    let pc = abs_i64(p - c.to_i64())
+    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+}
+
+fn abs_i64(v: i64) -> i64 {
+    if v < 0 { -v } else { v }
+}
+
+// Encode as 8-bit RGBA PNG (colour type 6), filter None per row,
+// zlib-compressed IDAT.
+pub fn encode_png(img: Image) -> Result<Vec<u8>, str> {
+    encode_png_inner(img, true, "", "")
+}
+
+// Encode as 8-bit RGB PNG (colour type 2); alpha is dropped.
+pub fn encode_png_rgb(img: Image) -> Result<Vec<u8>, str> {
+    encode_png_inner(img, false, "", "")
+}
+
+// RGBA PNG with one tEXt chunk (keyword, text) before IDAT.
+pub fn encode_png_with_text(img: Image, keyword: str, text: str) -> Result<Vec<u8>, str> {
+    if keyword.is_empty() || keyword.len() > 79 || keyword.contains("\u{0}") {
+        return .Err("PNG tEXt keyword must be 1..79 characters without NUL")
+    }
+    encode_png_inner(img, true, keyword, text)
+}
+
+fn encode_png_inner(img: Image, alpha: bool, keyword: str, text: str) -> Result<Vec<u8>, str> {
+    if !img.is_valid() { return .Err("cannot encode an invalid image as PNG") }
+    let raw = Vec.new<u8>()
+    let y: u64 = 0
+    loop {
+        if y >= img.height { break }
+        raw.push(0)
+        let x: u64 = 0
+        loop {
+            if x >= img.width { break }
+            let p = px_at(img, x, y)
+            raw.push(p.r.to_u8())
+            raw.push(p.g.to_u8())
+            raw.push(p.b.to_u8())
+            if alpha { raw.push(p.a.to_u8()) }
+            x = x + 1
+        }
+        y = y + 1
+    }
+    let compressed = std.compress.deflate.deflate_zlib(raw)
+
+    let out = Vec.new<u8>()
+    let signature = Vec.new<u8>()
+    signature.push(137)
+    signature.push(80)
+    signature.push(78)
+    signature.push(71)
+    signature.push(13)
+    signature.push(10)
+    signature.push(26)
+    signature.push(10)
+    append_bytes(mut out, signature)
+
+    let ihdr = Vec.new<u8>()
+    put_u32be(mut ihdr, img.width)
+    put_u32be(mut ihdr, img.height)
+    ihdr.push(8)
+    ihdr.push(if alpha { 6 } else { 2 })
+    ihdr.push(0)
+    ihdr.push(0)
+    ihdr.push(0)
+    png_chunk(mut out, "IHDR", ihdr)
+
+    if !keyword.is_empty() {
+        let body = Vec.new<u8>()
+        let i: u64 = 0
+        loop {
+            if i >= keyword.len() { break }
+            body.push(keyword.byte(i))
+            i = i + 1
+        }
+        body.push(0)
+        let j: u64 = 0
+        loop {
+            if j >= text.len() { break }
+            body.push(text.byte(j))
+            j = j + 1
+        }
+        png_chunk(mut out, "tEXt", body)
+    }
+    png_chunk(mut out, "IDAT", compressed)
+    png_chunk(mut out, "IEND", Vec.new<u8>())
+    .Ok(out)
+}
+
+fn append_bytes(mut out: Vec<u8>, extra: Vec<u8>) {
+    let i: u64 = 0
+    loop {
+        if i >= extra.len() { break }
+        out.push(extra[i])
+        i = i + 1
+    }
+}
+
+fn png_chunk(mut out: Vec<u8>, name: str, body: Vec<u8>) {
+    put_u32be(mut out, body.len())
+    let crc_data = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= name.len() { break }
+        out.push(name.byte(i))
+        crc_data.push(name.byte(i))
+        i = i + 1
+    }
+    append_bytes(mut out, body)
+    append_bytes(mut crc_data, body)
+    put_u32be(mut out, crc32(crc_data))
+}
+
+// ---------- metadata ----------
+
+pub struct Metadata {
+    format: str = "",
+    width: u64 = 0,
+    height: u64 = 0,
+    bit_depth: u64 = 0,
+    channels: u64 = 0,
+    // PNG colour type name, JPEG component layout, BMP depth label.
+    color: str = "",
+    interlaced: bool = false,
+    progressive: bool = false,
+    // EXIF orientation 1..8 for JPEG, 0 when absent.
+    orientation: u64 = 0,
+    density_x: u64 = 0,
+    density_y: u64 = 0,
+    // "dpi", "dpcm", "pixels-per-metre", "aspect", or "".
+    density_unit: str = "",
+    // Gamma times 100000 from a PNG gAMA chunk, 0 when absent.
+    gamma_milli: u64 = 0,
+    // PNG tEXt pairs and JPEG comments, in file order.
+    text: Vec<(str, str)> = [],
+    // PNG chunk names or JPEG marker names, in file order.
+    parts: Vec<str> = [],
+}
+
+// Sniff the format from the leading bytes and read its metadata
+// without decoding pixels. PNG, JPEG, BMP, PPM/PGM and GIF
+// headers are recognised.
+pub fn metadata(data: Vec<u8>) -> Result<Metadata, str> {
+    if is_png(data) { return png_metadata(data) }
+    if data.len() >= 2 && data[0] == 255 && data[1] == 216 {
+        return jpeg_metadata(data)
+    }
+    if data.len() >= 2 && data[0] == 66 && data[1] == 77 {
+        return bmp_metadata(data)
+    }
+    if data.len() >= 2 && data[0] == 80
+        && (data[1] == 54 || data[1] == 51 || data[1] == 53 || data[1] == 50) {
+        return ppm_metadata(data)
+    }
+    if data.len() >= 6 && bytes_to_str(data, 0, 3) == "GIF" {
+        return gif_metadata(data)
+    }
+    .Err("unrecognised image format (supported headers: PNG, JPEG, BMP, PPM/PGM, GIF)")
+}
+
+pub fn format_name(data: Vec<u8>) -> str {
+    let meta = metadata(data)
+    match meta { .Ok(v) => v.format.clone(), .Err(_) => "" }
+}
+
+// PNG header metadata: dimensions, depth, colour type, interlace
+// flag, pHYs density, gAMA, tEXt pairs and the chunk list. Pixel
+// data is not inflated.
+pub fn png_metadata(data: Vec<u8>) -> Result<Metadata, str> {
+    if !is_png(data) {
+        return .Err("not a PNG image: bad signature")
+    }
+    let meta = Metadata { format: "png" }
+    let pos: u64 = 8
+    loop {
+        if pos + 8 > data.len() { break }
+        let length = rd_u32be(data, pos)
+        let name = bytes_to_str(data, pos + 4, pos + 8)
+        if length > 2147483647 || pos + 12 + length > data.len() {
+            return .Err("truncated PNG chunk ${name}")
+        }
+        let body_at = pos + 8
+        meta.parts.push(name.clone())
+        if name == "IHDR" && length == 13 {
+            meta.width = rd_u32be(data, body_at)
+            meta.height = rd_u32be(data, body_at + 4)
+            meta.bit_depth = data[body_at + 8].to_u64()
+            let color_type = data[body_at + 9].to_u64()
+            meta.channels = png_channels(color_type)
+            meta.color = png_color_name(color_type)
+            meta.interlaced = data[body_at + 12] == 1
+        } else if name == "pHYs" && length == 9 {
+            meta.density_x = rd_u32be(data, body_at)
+            meta.density_y = rd_u32be(data, body_at + 4)
+            meta.density_unit = if data[body_at + 8] == 1 {
+                "pixels-per-metre"
+            } else {
+                "aspect"
+            }
+        } else if name == "gAMA" && length == 4 {
+            meta.gamma_milli = rd_u32be(data, body_at)
+        } else if name == "tEXt" {
+            let nul = find_byte(data, body_at, body_at + length, 0)
+            if nul < body_at + length {
+                meta.text.push((
+                    bytes_to_str(data, body_at, nul),
+                    bytes_to_str(data, nul + 1, body_at + length),
+                ))
+            }
+        } else if name == "IEND" {
+            break
+        }
+        pos = body_at + length + 4
+    }
+    if meta.width == 0 || meta.height == 0 {
+        return .Err("PNG has no usable IHDR chunk")
+    }
+    .Ok(meta)
+}
+
+fn find_byte(data: Vec<u8>, from: u64, to: u64, wanted: u8) -> u64 {
+    let i = from
+    loop {
+        if i >= to || i >= data.len() { break }
+        if data[i] == wanted { break }
+        i = i + 1
+    }
+    i
+}
+
+// JPEG header metadata: frame dimensions, sample precision,
+// component count, baseline/progressive coding, JFIF density,
+// EXIF orientation, comments and the marker list. Entropy-coded
+// scan data is not decoded; reading stops at the first scan.
+pub fn jpeg_metadata(data: Vec<u8>) -> Result<Metadata, str> {
+    if data.len() < 2 || data[0] != 255 || data[1] != 216 {
+        return .Err("not a JPEG image: bad start-of-image marker")
+    }
+    let meta = Metadata { format: "jpeg" }
+    meta.parts.push("SOI")
+    let pos: u64 = 2
+    loop {
+        // Markers start with 0xFF; padding 0xFF bytes may repeat.
+        if pos >= data.len() { break }
+        if data[pos] != 255 {
+            return .Err("JPEG marker expected at byte ${pos}")
+        }
+        loop {
+            if pos + 1 < data.len() && data[pos + 1] == 255 {
+                pos = pos + 1
+            } else {
+                break
+            }
+        }
+        if pos + 1 >= data.len() {
+            return .Err("truncated JPEG marker")
+        }
+        let marker = data[pos + 1].to_u64()
+        pos = pos + 2
+        if marker == 0 {
+            continue
+        }
+        if marker == 217 {
+            meta.parts.push("EOI")
+            break
+        }
+        // Standalone markers carry no length: TEM and RST0..RST7.
+        if marker == 1 || (marker >= 208 && marker <= 215) {
+            meta.parts.push(jpeg_marker_name(marker))
+            continue
+        }
+        if pos + 2 > data.len() {
+            return .Err("truncated JPEG segment")
+        }
+        let seg_len = rd_u16be(data, pos)
+        if seg_len < 2 || pos + seg_len > data.len() {
+            return .Err("truncated JPEG segment ${jpeg_marker_name(marker)}")
+        }
+        let body_at = pos + 2
+        let body_len = seg_len - 2
+        meta.parts.push(jpeg_marker_name(marker))
+        if is_sof_marker(marker) {
+            if body_len < 6 {
+                return .Err("truncated JPEG frame header")
+            }
+            meta.bit_depth = data[body_at].to_u64()
+            meta.height = rd_u16be(data, body_at + 1)
+            meta.width = rd_u16be(data, body_at + 3)
+            meta.channels = data[body_at + 5].to_u64()
+            meta.progressive = marker == 194 || marker == 198
+                || marker == 202 || marker == 206
+            meta.color = if meta.channels == 1 { "greyscale" }
+                else if meta.channels == 3 { "ycbcr" }
+                else if meta.channels == 4 { "cmyk" }
+                else { "${meta.channels}-component" }
+        } else if marker == 224 && body_len >= 12
+            && bytes_to_str(data, body_at, body_at + 4) == "JFIF" {
+            let unit = data[body_at + 7].to_u64()
+            meta.density_x = rd_u16be(data, body_at + 8)
+            meta.density_y = rd_u16be(data, body_at + 10)
+            meta.density_unit = if unit == 1 { "dpi" }
+                else if unit == 2 { "dpcm" }
+                else { "aspect" }
+        } else if marker == 225 && body_len >= 6
+            && bytes_to_str(data, body_at, body_at + 4) == "Exif" {
+            meta.orientation = exif_orientation(data, body_at + 6, body_at + body_len)
+        } else if marker == 254 {
+            meta.text.push((
+                "Comment",
+                bytes_to_str(data, body_at, body_at + body_len),
+            ))
+        } else if marker == 218 {
+            // Start of scan: entropy data follows, header reading ends.
+            break
+        }
+        pos = pos + seg_len
+    }
+    if meta.width == 0 || meta.height == 0 {
+        return .Err("JPEG has no frame header before its scan data")
+    }
+    .Ok(meta)
+}
+
+fn is_sof_marker(marker: u64) -> bool {
+    // SOF0..SOF15 except DHT (C4), JPG (C8) and DAC (CC).
+    marker >= 192 && marker <= 207
+        && marker != 196 && marker != 200 && marker != 204
+}
+
+fn jpeg_marker_name(marker: u64) -> str {
+    if marker == 216 { "SOI" }
+    else if marker == 217 { "EOI" }
+    else if marker == 218 { "SOS" }
+    else if marker == 219 { "DQT" }
+    else if marker == 196 { "DHT" }
+    else if marker == 221 { "DRI" }
+    else if marker == 254 { "COM" }
+    else if marker >= 224 && marker <= 239 { "APP${marker - 224}" }
+    else if is_sof_marker(marker) { "SOF${marker - 192}" }
+    else if marker >= 208 && marker <= 215 { "RST${marker - 208}" }
+    else { "FF${marker}" }
+}
+
+// EXIF orientation (tag 0x0112) from IFD0 of the TIFF block that
+// follows the "Exif\0\0" prefix. Returns 0 when absent or unreadable.
+fn exif_orientation(data: Vec<u8>, tiff_at: u64, limit: u64) -> u64 {
+    if tiff_at + 8 > limit || limit > data.len() { return 0 }
+    let little = data[tiff_at] == 73 && data[tiff_at + 1] == 73
+    let big = data[tiff_at] == 77 && data[tiff_at + 1] == 77
+    if !little && !big { return 0 }
+    let magic = if little { rd_u16le(data, tiff_at + 2) } else { rd_u16be(data, tiff_at + 2) }
+    if magic != 42 { return 0 }
+    let ifd_offset = if little { rd_u32le(data, tiff_at + 4) } else { rd_u32be(data, tiff_at + 4) }
+    let ifd_at = tiff_at + ifd_offset
+    if ifd_at + 2 > limit { return 0 }
+    let entries = if little { rd_u16le(data, ifd_at) } else { rd_u16be(data, ifd_at) }
+    let i: u64 = 0
+    loop {
+        if i >= entries { break }
+        let entry_at = ifd_at + 2 + i * 12
+        if entry_at + 12 > limit { break }
+        let tag = if little { rd_u16le(data, entry_at) } else { rd_u16be(data, entry_at) }
+        if tag == 274 {
+            // SHORT value lives in the first two bytes of the
+            // four-byte value field, in file byte order.
+            let value = if little {
+                rd_u16le(data, entry_at + 8)
+            } else {
+                rd_u16be(data, entry_at + 8)
+            }
+            if value >= 1 && value <= 8 { return value }
+            return 0
+        }
+        i = i + 1
+    }
+    0
+}
+
+fn bmp_metadata(data: Vec<u8>) -> Result<Metadata, str> {
+    if data.len() < 54 {
+        return .Err("truncated BMP header")
+    }
+    let width = rd_i32le(data, 18)
+    let height = rd_i32le(data, 22)
+    let bpp = rd_u16le(data, 28)
+    if width <= 0 || height == 0 {
+        return .Err("BMP dimensions are not usable")
+    }
+    let meta = Metadata {
+        format: "bmp",
+        width: width.to_u64(),
+        height: if height < 0 { (-height).to_u64() } else { height.to_u64() },
+        bit_depth: 8,
+        channels: if bpp == 8 { 1 } else { bpp / 8 },
+        color: "${bpp}bpp",
+    }
+    meta.parts.push("BITMAPINFOHEADER")
+    .Ok(meta)
+}
+
+fn ppm_metadata(data: Vec<u8>) -> Result<Metadata, str> {
+    let colour = data[1] == 54 || data[1] == 51
+    let width_r = ppm_token(data, 2)
+    if width_r is .Err(msg) { return .Err(msg.clone()) }
+    let width_tok: (str, u64) = match width_r { .Ok(v) => v, .Err(_) => ("", 0) }
+    let height_r = ppm_token(data, width_tok.1)
+    if height_r is .Err(msg) { return .Err(msg.clone()) }
+    let height_tok: (str, u64) = match height_r { .Ok(v) => v, .Err(_) => ("", 0) }
+    let max_r = ppm_token(data, height_tok.1)
+    if max_r is .Err(msg) { return .Err(msg.clone()) }
+    let max_tok: (str, u64) = match max_r { .Ok(v) => v, .Err(_) => ("", 0) }
+    let w = parse_header_u64(width_tok.0) ?? 0
+    let h = parse_header_u64(height_tok.0) ?? 0
+    let maxv = parse_header_u64(max_tok.0) ?? 0
+    if w == 0 || h == 0 || maxv == 0 {
+        return .Err("malformed Netpbm header")
+    }
+    .Ok(Metadata {
+        format: if colour { "ppm" } else { "pgm" },
+        width: w,
+        height: h,
+        bit_depth: if maxv < 256 { 8 } else { 16 },
+        channels: if colour { 3 } else { 1 },
+        color: if colour { "rgb" } else { "greyscale" },
+    })
+}
+
+fn gif_metadata(data: Vec<u8>) -> Result<Metadata, str> {
+    if data.len() < 13 {
+        return .Err("truncated GIF header")
+    }
+    let version = bytes_to_str(data, 0, 6)
+    if version != "GIF87a" && version != "GIF89a" {
+        return .Err("unsupported GIF version ${version}")
+    }
+    .Ok(Metadata {
+        format: "gif",
+        width: rd_u16le(data, 6),
+        height: rd_u16le(data, 8),
+        bit_depth: 8,
+        channels: 1,
+        color: "palette",
+    })
+}
+
+// Decode by sniffing the header: PNG, BMP and PPM/PGM produce
+// pixels. JPEG and GIF headers are readable through metadata();
+// their pixel data uses coding this package does not implement,
+// and decode() says so instead of guessing.
+pub fn decode(data: Vec<u8>) -> Result<Image, str> {
+    if is_png(data) { return decode_png(data) }
+    if data.len() >= 2 && data[0] == 66 && data[1] == 77 {
+        return decode_bmp(data)
+    }
+    if data.len() >= 2 && data[0] == 80 {
+        return decode_ppm(data)
+    }
+    if data.len() >= 2 && data[0] == 255 && data[1] == 216 {
+        return .Err("JPEG pixel decoding is not supported; jpeg_metadata() reads its header")
+    }
+    if data.len() >= 3 && bytes_to_str(data, 0, 3) == "GIF" {
+        return .Err("GIF pixel decoding is not supported; metadata() reads its header")
+    }
+    .Err("unrecognised image format (decodable: PNG, BMP, PPM/PGM)")
+}

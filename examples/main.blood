@@ -1,0 +1,66 @@
+namespace bloodstack_image
+
+// Example: build a small gradient, run it through the transforms,
+// encode it three ways, decode it back, and read metadata from a
+// JPEG header. Run with `blood run`.
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let made = Image.new(8, 4)
+    let img = match made { .Ok(v) => v, .Err(_) => Image {} }
+    let y: u64 = 0
+    loop {
+        if y >= img.height { break }
+        let x: u64 = 0
+        loop {
+            if x >= img.width { break }
+            img.set(x, y, pixel(x * 36, y * 85, 200 - x * 20))
+            x = x + 1
+        }
+        y = y + 1
+    }
+
+    let small = match img.resize_bilinear(4, 2) { .Ok(v) => v, .Err(_) => Image {} }
+    let grey = match small.grayscale() { .Ok(v) => v, .Err(_) => Image {} }
+    let soft = match img.box_blur(1) { .Ok(v) => v, .Err(_) => Image {} }
+    let centre = soft.get(4, 2) ?? Pixel {}
+    std.sys.Stdio.write_out("source ${img.width}x${img.height}, bilinear ${small.width}x${small.height}\n")?
+    std.sys.Stdio.write_out("grey corner r=${(grey.get(0, 0) ?? Pixel {}).r}, blurred centre (${centre.r}, ${centre.g}, ${centre.b})\n")?
+
+    let png = match encode_png_with_text(img, "Title", "Gradient") {
+        .Ok(v) => v, .Err(_) => Vec.new<u8>(),
+    }
+    let bmp = match encode_bmp(img) { .Ok(v) => v, .Err(_) => Vec.new<u8>() }
+    let ppm = match encode_ppm(img) { .Ok(v) => v, .Err(_) => Vec.new<u8>() }
+    std.sys.Stdio.write_out("encoded png=${png.len()} bmp=${bmp.len()} ppm=${ppm.len()} bytes\n")?
+
+    let back = match decode(png) { .Ok(v) => v, .Err(_) => Image {} }
+    let same = back.pixels.len() == img.pixels.len()
+        && (back.get(7, 3) ?? Pixel {}).r == (img.get(7, 3) ?? Pixel {}).r
+    std.sys.Stdio.write_out("png round trip ${back.width}x${back.height} identical=${same}\n")?
+
+    let meta = match metadata(png) { .Ok(v) => v, .Err(_) => Metadata {} }
+    std.sys.Stdio.write_out("png metadata ${meta.format} ${meta.width}x${meta.height} ${meta.color} ${meta.bit_depth}-bit text=${meta.text.len()}\n")?
+
+    // A JPEG header: SOI, JFIF APP0 at 72 dpi, SOF0 frame 640x480.
+    let jpeg = hex_bytes("ffd8ffe000104a46494600010101004800480000ffc000110801e0028003012200021101031101ffd9")
+    let jmeta = match jpeg_metadata(jpeg) { .Ok(v) => v, .Err(_) => Metadata {} }
+    std.sys.Stdio.write_out("jpeg metadata ${jmeta.width}x${jmeta.height} ${jmeta.color} ${jmeta.density_x}${jmeta.density_unit} progressive=${jmeta.progressive}\n")?
+}
+
+fn hex_bytes(hex: str) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i + 1 >= hex.len() { break }
+        out.push((hex_digit(hex.byte(i)) * 16 + hex_digit(hex.byte(i + 1))).to_u8())
+        i = i + 2
+    }
+    out
+}
+
+fn hex_digit(b: u8) -> u64 {
+    if b >= 48 && b <= 57 { (b - 48).to_u64() }
+    else if b >= 97 && b <= 102 { (b - 87).to_u64() }
+    else if b >= 65 && b <= 70 { (b - 55).to_u64() }
+    else { 0 }
+}
