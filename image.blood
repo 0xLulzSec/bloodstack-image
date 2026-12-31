@@ -76,10 +76,14 @@ fn checked_pixel_bytes(width: u64, height: u64) -> Result<u64, str> {
     if width == 0 || height == 0 {
         return .Err("image dimensions must be at least 1x1, got ${width}x${height}")
     }
-    // Cap at 2^28 pixels (1 GiB of RGBA) so a hostile header cannot
-    // ask for an unbounded allocation.
-    if width > 268435456 || height > 268435456 || width > 268435456 / height {
-        return .Err("image ${width}x${height} exceeds the 268435456-pixel limit")
+    // Cap at 2^24 pixels (64 MiB of RGBA) and 32768 per axis so a
+    // hostile header cannot ask for a gigabyte-scale allocation:
+    // decoders also hold the compressed input and the inflated
+    // raster (up to 8 bytes/pixel for 16-bit RGBA) alongside the
+    // RGBA output, so the pixel cap must bound the sum, not just
+    // the output. Division form keeps the check overflow-free.
+    if width > 32768 || height > 32768 || width > 16777216 / height {
+        return .Err("image ${width}x${height} exceeds the 16777216-pixel / 32768-per-axis limit")
     }
     .Ok(width * height * 4)
 }
@@ -91,8 +95,8 @@ fn checked_pixel_bytes(width: u64, height: u64) -> Result<u64, str> {
 // being false.
 pub fn Image.is_valid(img: Image) -> bool {
     if img.width == 0 || img.height == 0 { return false }
-    if img.width > 268435456 || img.height > 268435456 { return false }
-    if img.width > 268435456 / img.height { return false }
+    if img.width > 32768 || img.height > 32768 { return false }
+    if img.width > 16777216 / img.height { return false }
     img.pixels.len() == img.width * img.height * 4
 }
 
@@ -162,7 +166,7 @@ pub fn Image.crop(img: Image, x: u64, y: u64, width: u64, height: u64) -> Result
 }
 
 // Resize cap decision: the output is capped by the same
-// 268435456-pixel limit as every Image (1 GiB of RGBA), with no
+// 16777216-pixel limit as every Image (64 MiB of RGBA), with no
 // separate lower resize cap and no source:output ratio limit.
 // The destination dimensions are the caller's explicit choice,
 // not a hostile header field, so a 1x1 source may legitimately
@@ -195,8 +199,9 @@ pub fn Image.resize_nearest(img: Image, width: u64, height: u64) -> Result<Image
 }
 
 // Bilinear resize. Destination centres map onto source coordinates
-// (align-corners-off convention), edges clamp, and each channel —
-// alpha included — interpolates independently.
+// (align-corners-off convention), edges clamp, and colours
+// interpolate premultiplied by alpha: a fully transparent red
+// pixel must not bleed red into a neighbouring opaque pixel.
 pub fn Image.resize_bilinear(img: Image, width: u64, height: u64) -> Result<Image, str> {
     if !img.is_valid() { return .Err("cannot resize an invalid image") }
     let made = Image.new(width, height)
@@ -222,11 +227,22 @@ pub fn Image.resize_bilinear(img: Image, width: u64, height: u64) -> Result<Imag
             let p10 = px_at(img, x1, y0)
             let p01 = px_at(img, x0, y1)
             let p11 = px_at(img, x1, y1)
+            let alpha = bilerp_f64(p00.a.to_f64(), p10.a.to_f64(),
+                p01.a.to_f64(), p11.a.to_f64(), tx, ty)
             out.set(x, y, Pixel {
-                r: bilerp(p00.r, p10.r, p01.r, p11.r, tx, ty),
-                g: bilerp(p00.g, p10.g, p01.g, p11.g, tx, ty),
-                b: bilerp(p00.b, p10.b, p01.b, p11.b, tx, ty),
-                a: bilerp(p00.a, p10.a, p01.a, p11.a, tx, ty),
+                r: unpremultiply(bilerp_f64(
+                    (p00.r * p00.a).to_f64(), (p10.r * p10.a).to_f64(),
+                    (p01.r * p01.a).to_f64(), (p11.r * p11.a).to_f64(),
+                    tx, ty), alpha),
+                g: unpremultiply(bilerp_f64(
+                    (p00.g * p00.a).to_f64(), (p10.g * p10.a).to_f64(),
+                    (p01.g * p01.a).to_f64(), (p11.g * p11.a).to_f64(),
+                    tx, ty), alpha),
+                b: unpremultiply(bilerp_f64(
+                    (p00.b * p00.a).to_f64(), (p10.b * p10.a).to_f64(),
+                    (p01.b * p01.a).to_f64(), (p11.b * p11.a).to_f64(),
+                    tx, ty), alpha),
+                a: clamp255((alpha + 0.5).to_u64()),
             })
             x = x + 1
         }
@@ -235,11 +251,19 @@ pub fn Image.resize_bilinear(img: Image, width: u64, height: u64) -> Result<Imag
     .Ok(out)
 }
 
-fn bilerp(v00: u64, v10: u64, v01: u64, v11: u64, tx: f64, ty: f64) -> u64 {
-    let top = v00.to_f64() * (1.0 - tx) + v10.to_f64() * tx
-    let bottom = v01.to_f64() * (1.0 - tx) + v11.to_f64() * tx
-    let v = top * (1.0 - ty) + bottom * ty
-    clamp255((v + 0.5).to_u64())
+fn bilerp_f64(v00: f64, v10: f64, v01: f64, v11: f64,
+              tx: f64, ty: f64) -> f64 {
+    let top = v00 * (1.0 - tx) + v10 * tx
+    let bottom = v01 * (1.0 - tx) + v11 * tx
+    top * (1.0 - ty) + bottom * ty
+}
+
+// Premultiplied channel sum back to a straight channel. Zero
+// interpolated alpha means no colour information survives, so the
+// result is transparent black rather than a leaked hue.
+fn unpremultiply(premultiplied: f64, alpha: f64) -> u64 {
+    if alpha <= 0.5 { 0 }
+    else { clamp255((premultiplied / alpha + 0.5).to_u64()) }
 }
 
 fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {

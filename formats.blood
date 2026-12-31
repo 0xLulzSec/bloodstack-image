@@ -66,7 +66,35 @@ fn bytes_to_str(d: Vec<u8>, from: u64, to: u64) -> str {
         if b >= 32 && b < 127 { clean.push_byte(b) } else { clean.push_byte(63) }
         j = j + 1
     }
-    clean.to_str() ?? ""
+    // clean holds printable ASCII only, so decoding cannot fail;
+    // the fallback is a visible marker, never a silent empty
+    // string a validator could mistake for "no value".
+    clean.to_str() ?? "?"
+}
+
+// PNG tEXt/zTXt keyword and text are Latin-1 (ISO 8859-1), not
+// UTF-8 and not ASCII: byte 0xE9 is "é". Transcode to UTF-8 so
+// metadata reports the character other readers see, instead of
+// lossy "?" placeholders. Controls (already rejected by chunk
+// validation, newline excepted) still map to "?" so a metadata
+// value cannot inject raw control bytes into a log line.
+fn latin1_to_str(d: Vec<u8>, from: u64, to: u64) -> str {
+    let clean = std.bytes.Bytes.new()
+    let i = from
+    loop {
+        if i >= to || i >= d.len() { break }
+        let b = d[i].to_u64()
+        if b >= 32 && b < 127 {
+            clean.push_byte(d[i])
+        } else if b >= 160 {
+            clean.push_byte((192 | (b >> 6)).to_u8())
+            clean.push_byte((128 | (b & 63)).to_u8())
+        } else {
+            clean.push_byte(63)
+        }
+        i = i + 1
+    }
+    clean.to_str() ?? "?"
 }
 
 // ---------- PPM / PGM (Netpbm) ----------
@@ -504,11 +532,19 @@ pub fn decode_bmp(data: Vec<u8>) -> Result<Image, str> {
                 })
             } else if bpp == 32 {
                 let at = row_at + x * 4
+                // The fourth byte is reserved in a plain
+                // BITMAPINFOHEADER BI_RGB image (writers leave it
+                // 0); it is alpha only when a V3+ header carries
+                // the standard alpha mask. Treating reserved 0 as
+                // alpha would render ordinary 32bpp BMPs fully
+                // transparent.
+                let has_alpha = dib_size >= 56
+                    && rd_u32le(data, 66) == 4278190080
                 img.set(x, row, Pixel {
                     r: data[at + 2].to_u64(),
                     g: data[at + 1].to_u64(),
                     b: data[at].to_u64(),
-                    a: data[at + 3].to_u64(),
+                    a: if has_alpha { data[at + 3].to_u64() } else { 255 },
                 })
             } else {
                 let index = if bpp == 8 {
@@ -672,14 +708,19 @@ fn encode_bmp_depth(img: Image, bpp: u64) -> Result<Vec<u8>, str> {
     let bytes_per = bpp / 8
     let stride = ((bpp * img.width + 31) / 32) * 4
     let pixel_bytes = stride * img.height
-    let file_size = 54 + pixel_bytes
+    // 32bpp carries alpha, so it is written as BITMAPV4HEADER
+    // (108 bytes) with the standard BGR+A channel masks: in a
+    // plain 40-byte header the fourth byte is reserved, and a
+    // spec reader would discard the alpha this encoder wrote.
+    let dib_size: u64 = if bpp == 32 { 108 } else { 40 }
+    let file_size = 14 + dib_size + pixel_bytes
     let out = Vec.new<u8>()
     out.push(66)
     out.push(77)
     put_u32le(mut out, file_size)
     put_u32le(mut out, 0)
-    put_u32le(mut out, 54)
-    put_u32le(mut out, 40)
+    put_u32le(mut out, 14 + dib_size)
+    put_u32le(mut out, dib_size)
     put_u32le(mut out, img.width)
     put_u32le(mut out, img.height)
     put_u16le(mut out, 1)
@@ -690,6 +731,20 @@ fn encode_bmp_depth(img: Image, bpp: u64) -> Result<Vec<u8>, str> {
     put_u32le(mut out, 2835)
     put_u32le(mut out, 0)
     put_u32le(mut out, 0)
+    if bpp == 32 {
+        put_u32le(mut out, 16711680)
+        put_u32le(mut out, 65280)
+        put_u32le(mut out, 255)
+        put_u32le(mut out, 4278190080)
+        // LCS_sRGB colour space, then zero endpoints and gamma.
+        put_u32le(mut out, 1934772034)
+        let z: u64 = 0
+        loop {
+            if z >= 48 { break }
+            out.push(0)
+            z = z + 1
+        }
+    }
     let row: u64 = 0
     loop {
         if row >= img.height { break }
@@ -805,7 +860,11 @@ fn png_text_chunk_ok(data: Vec<u8>, body_at: u64, length: u64) -> bool {
     loop {
         if i >= body_at + length { break }
         let b = data[i]
-        if (b < 32 && b != 10) || b == 127 { return false }
+        // Latin-1 printable text: no C0 controls except newline,
+        // and no DEL/C1 controls (127..159).
+        if (b < 32 && b != 10) || (b >= 127 && b <= 159) {
+            return false
+        }
         i = i + 1
     }
     true
@@ -819,16 +878,61 @@ fn png_ztxt_chunk_ok(data: Vec<u8>, body_at: u64, length: u64) -> bool {
     png_keyword_ok(data, body_at, nul) && data[nul + 1] == 0
 }
 
-// Inflated/plain text body: no controls except newline (and tab
-// in iTXt UTF-8 text is still a control here; encoders that emit
-// it are rare and a log reader is the consumer that matters).
+// Inflated zTXt text body is Latin-1 like tEXt: no controls
+// except newline, no DEL/C1 controls (127..159).
 fn png_text_bytes_ok(text: Vec<u8>) -> bool {
     let i: u64 = 0
     loop {
         if i >= text.len() { break }
         let b = text[i]
-        if (b < 32 && b != 10) || b == 127 { return false }
+        if (b < 32 && b != 10) || (b >= 127 && b <= 159) {
+            return false
+        }
         i = i + 1
+    }
+    true
+}
+
+// iTXt text and translated keyword are UTF-8 by spec. Validate
+// strictly -- overlong forms, surrogates, code points past
+// U+10FFFF, truncated sequences and C0/C1 controls are rejected
+// fail-closed, because a lenient reader that substitutes U+FFFD
+// and a strict reader that errors would extract different text
+// from the same chunk. (Tab is a control here; encoders that
+// emit it are rare and a log reader is the consumer that
+// matters.)
+fn png_utf8_text_ok(text: Vec<u8>) -> bool {
+    let i: u64 = 0
+    loop {
+        if i >= text.len() { break }
+        let b = text[i].to_u64()
+        if b < 128 {
+            if (b < 32 && b != 10) || b == 127 { return false }
+            i = i + 1
+            continue
+        }
+        let extra: u64 = if b >= 194 && b <= 223 { 1 }
+            else if b >= 224 && b <= 239 { 2 }
+            else if b >= 240 && b <= 244 { 3 }
+            else { return false }
+        if i + extra >= text.len() { return false }
+        let cp = b & (if extra == 1 { 31 } else if extra == 2 { 15 } else { 7 })
+        let j: u64 = 1
+        loop {
+            if j > extra { break }
+            let cont = text[i + j].to_u64()
+            if cont < 128 || cont > 191 { return false }
+            cp = (cp << 6) | (cont & 63)
+            j = j + 1
+        }
+        let minimum: u64 = if extra == 1 { 128 }
+            else if extra == 2 { 2048 } else { 65536 }
+        if cp < minimum || cp > 1114111
+            || (cp >= 55296 && cp <= 57343)
+            || (cp >= 128 && cp <= 159) {
+            return false
+        }
+        i = i + extra + 1
     }
     true
 }
@@ -1153,6 +1257,20 @@ fn png_ancillary_check(mut st: PngAncillary, data: Vec<u8>,
             if trans_end >= body_at + length {
                 return .Err("truncated PNG iTXt translated keyword")
             }
+            // Language tag is ASCII (BCP 47); translated keyword
+            // is UTF-8 like the text itself.
+            let li = nul + 3
+            loop {
+                if li >= lang_end { break }
+                if data[li] < 32 || data[li] > 126 {
+                    return .Err("PNG iTXt language tag is not printable ASCII")
+                }
+                li = li + 1
+            }
+            if !png_utf8_text_ok(
+                data.slice(lang_end + 1, trans_end)) {
+                return .Err("PNG iTXt translated keyword is not valid UTF-8 text")
+            }
             if data[nul + 1] == 1 {
                 let inflated = try std.compress.deflate.inflate_zlib(
                     data.slice(trans_end + 1, body_at + length),
@@ -1167,9 +1285,9 @@ fn png_ancillary_check(mut st: PngAncillary, data: Vec<u8>,
                 text_len = text.len()
             } else {
                 text_len = body_at + length - (trans_end + 1)
-                if !png_text_bytes_ok(
+                if !png_utf8_text_ok(
                     data.slice(trans_end + 1, body_at + length)) {
-                    return .Err("PNG iTXt text carries control characters")
+                    return .Err("PNG iTXt text is not valid UTF-8 text")
                 }
             }
         }
@@ -1596,12 +1714,12 @@ fn abs_i64(v: i64) -> i64 {
 // Encode as 8-bit RGBA PNG (colour type 6), filter None per row,
 // zlib-compressed IDAT.
 pub fn encode_png(img: Image) -> Result<Vec<u8>, str> {
-    encode_png_inner(img, true, "", "")
+    encode_png_inner(img, true, "", Vec.new<u8>())
 }
 
 // Encode as 8-bit RGB PNG (colour type 2); alpha is dropped.
 pub fn encode_png_rgb(img: Image) -> Result<Vec<u8>, str> {
-    encode_png_inner(img, false, "", "")
+    encode_png_inner(img, false, "", Vec.new<u8>())
 }
 
 // RGBA PNG with one tEXt chunk (keyword, text) before IDAT.
@@ -1628,19 +1746,41 @@ pub fn encode_png_with_text(img: Image, keyword: str, text: str) -> Result<Vec<u
     if text.len() > 1048576 {
         return .Err("PNG tEXt text exceeds 1048576 bytes")
     }
+    // tEXt text is Latin-1, but a Blood str is UTF-8: writing the
+    // str bytes verbatim would store "é" as the two Latin-1
+    // characters "Ã©" for every other reader. Transcode code
+    // points up to U+00FF to single Latin-1 bytes and reject the
+    // rest fail-closed (use iTXt in another encoder for full
+    // Unicode); controls including DEL/C1 are refused too.
+    let text_bytes = Vec.new<u8>()
     let j: u64 = 0
     loop {
         if j >= text.len() { break }
-        let b = text.byte(j)
-        if (b < 32 && b != 10) || b == 127 {
+        let b = text.byte(j).to_u64()
+        let cp: u64 = 0
+        let width: u64 = 1
+        if b < 128 {
+            cp = b
+        } else if b >= 194 && b <= 223 && j + 1 < text.len()
+            && text.byte(j + 1) >= 128 && text.byte(j + 1) <= 191 {
+            cp = ((b & 31) << 6) | (text.byte(j + 1).to_u64() & 63)
+            width = 2
+            if cp < 128 {
+                return .Err("PNG tEXt text is not valid UTF-8")
+            }
+        } else {
+            return .Err("PNG tEXt text must be Latin-1 (code points up to U+00FF); characters beyond Latin-1 cannot be stored in tEXt")
+        }
+        if (cp < 32 && cp != 10) || (cp >= 127 && cp <= 159) {
             return .Err("PNG tEXt text must not contain NUL or control characters")
         }
-        j = j + 1
+        text_bytes.push(cp.to_u8())
+        j = j + width
     }
-    encode_png_inner(img, true, keyword, text)
+    encode_png_inner(img, true, keyword, text_bytes)
 }
 
-fn encode_png_inner(img: Image, alpha: bool, keyword: str, text: str) -> Result<Vec<u8>, str> {
+fn encode_png_inner(img: Image, alpha: bool, keyword: str, text: Vec<u8>) -> Result<Vec<u8>, str> {
     if !img.is_valid() { return .Err("cannot encode an invalid image as PNG") }
     let raw = Vec.new<u8>()
     let y: u64 = 0
@@ -1695,7 +1835,7 @@ fn encode_png_inner(img: Image, alpha: bool, keyword: str, text: str) -> Result<
         let j: u64 = 0
         loop {
             if j >= text.len() { break }
-            body.push(text.byte(j))
+            body.push(text[j])
             j = j + 1
         }
         png_chunk(mut out, "tEXt", body)
@@ -1882,6 +2022,10 @@ pub fn png_metadata(data: Vec<u8>) -> Result<Metadata, str> {
                 return .Err("unknown PNG interlace method ${interlace}")
             }
             meta.interlaced = interlace == 1
+            // Metadata must not bless dimensions the decoder's
+            // allocation cap would refuse.
+            let dims = checked_pixel_bytes(meta.width, meta.height)
+            if dims is .Err(msg) { return .Err(msg.clone()) }
         } else if name == "pHYs" {
             if seen_phys { return .Err("duplicate PNG pHYs chunk") }
             if length != 9 {
@@ -1913,12 +2057,12 @@ pub fn png_metadata(data: Vec<u8>) -> Result<Metadata, str> {
             if text_bytes > 1048576 {
                 return .Err("PNG text metadata exceeds 1048576 bytes")
             }
-            // bytes_to_str keeps printable ASCII only, so embedded
-            // newlines or controls cannot inject into logs/headers
-            // through a metadata value.
+            // tEXt is Latin-1: transcode to UTF-8 so "é" reports
+            // as "é", while controls still map to "?" so a value
+            // cannot inject raw control bytes into logs/headers.
             meta.text.push((
-                bytes_to_str(data, body_at, nul),
-                bytes_to_str(data, nul + 1, body_at + length),
+                latin1_to_str(data, body_at, nul),
+                latin1_to_str(data, nul + 1, body_at + length),
             ))
         } else if name == "zTXt" {
             if !png_ztxt_chunk_ok(data, body_at, length) {
@@ -2223,6 +2367,8 @@ pub fn jpeg_metadata(data: Vec<u8>) -> Result<Metadata, str> {
     if seen_dht && meta.arithmetic {
         return .Err("JPEG Huffman tables on an arithmetic-coded frame")
     }
+    let dims = checked_pixel_bytes(meta.width, meta.height)
+    if dims is .Err(msg) { return .Err(msg.clone()) }
     .Ok(meta)
 }
 
@@ -2354,6 +2500,9 @@ fn bmp_metadata(data: Vec<u8>) -> Result<Metadata, str> {
     if bpp > 8 && rd_u32le(data, 46) != 0 {
         return .Err("BMP ${bpp}bpp image declares a palette it cannot use")
     }
+    if bpp > 8 && rd_u32le(data, 10) != 14 + dib_size {
+        return .Err("BMP pixel data offset ${rd_u32le(data, 10)} does not follow the header at ${14 + dib_size}")
+    }
     if bpp <= 8 {
         let palette_at = 14 + dib_size
         let palette_max: u64 = 1 << bpp
@@ -2376,11 +2525,16 @@ fn bmp_metadata(data: Vec<u8>) -> Result<Metadata, str> {
             entry_at = entry_at + 4
         }
     }
+    let bmp_h = if height < 0 { (-height).to_u64() } else { height.to_u64() }
+    let dims = checked_pixel_bytes(width.to_u64(), bmp_h)
+    if dims is .Err(msg) { return .Err(msg.clone()) }
     let meta = Metadata {
         format: "bmp",
         width: width.to_u64(),
-        height: if height < 0 { (-height).to_u64() } else { height.to_u64() },
-        bit_depth: 8,
+        height: bmp_h,
+        // Palette images report their index depth (4/8), direct
+        // colour its per-channel depth.
+        bit_depth: if bpp <= 8 { bpp } else { 8 },
         channels: if bpp <= 8 { 1 } else { bpp / 8 },
         color: if compression == 1 { "8bpp-rle" }
             else if compression == 2 { "4bpp-rle" }
@@ -2410,6 +2564,8 @@ fn ppm_metadata(data: Vec<u8>) -> Result<Metadata, str> {
     if w == 0 || h == 0 || maxv == 0 || maxv > 65535 {
         return .Err("malformed Netpbm header")
     }
+    let dims = checked_pixel_bytes(w, h)
+    if dims is .Err(msg) { return .Err(msg.clone()) }
     .Ok(Metadata {
         format: if colour { "ppm" } else { "pgm" },
         width: w,
@@ -2442,6 +2598,8 @@ fn gif_metadata(data: Vec<u8>) -> Result<Metadata, str> {
     if canvas_w == 0 || canvas_h == 0 {
         return .Err("GIF dimensions are not usable")
     }
+    let dims = checked_pixel_bytes(canvas_w, canvas_h)
+    if dims is .Err(msg) { return .Err(msg.clone()) }
     let packed = data[10].to_u64()
     let pos: u64 = 13
     let gct_entries: u64 = 0
