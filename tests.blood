@@ -1365,3 +1365,170 @@ test "audit: two-byte netpbm magic is an error not an underflow" {
     assert decode_ppm(over8) is .Err(_)
     assert decode_ppm(std.bytes.of_str("P2 1 1 15 16")) is .Err(_)
 }
+
+// ---------- audit 2026-12-31 fixer regressions ----------
+// BLOODSTACK-IMAGE-01..08 + Rumi Batch4 P2 (tEXt UTF-8). Most
+// structure checks already held at the repinned HEAD; the tests
+// below pin the remaining gaps (allocation cap, BMP reserved
+// alpha, Latin-1/UTF-8 text, premultiplied bilinear, metadata
+// dimension caps) plus one adversarial trigger per ticket.
+
+test "audit01 allocation cap bounds pixels and axis before allocation" {
+    // 16384x16384 was a 1 GiB RGBA allocation under the old cap.
+    assert Image.new(16384, 16384) is .Err(_)
+    assert Image.new(4097, 4096) is .Err(_)
+    assert Image.new(32769, 1) is .Err(_)
+    assert Image.new(1, 32769) is .Err(_)
+    let evil = Image { width: 16384, height: 16384, pixels: Vec.new<u8>() }
+    assert !evil.is_valid()
+    // Tiny files claiming huge canvases fail on the cap/raster,
+    // in every decoder and in metadata alike.
+    assert decode_ppm(std.bytes.of_str("P6 16384 16384 255 x")) is .Err(_)
+    assert metadata(std.bytes.of_str("P6 16384 16384 255 x")) is .Err(_)
+    let png = hostile_png(
+        std.compress.deflate.deflate_zlib(unhex("00ff0000ff")),
+        16384, 16384)
+    assert decode_png(png) is .Err(_)
+    assert png_metadata(png) is .Err(_)
+}
+
+test "audit02 png inflate capped at implied raster exactly" {
+    // 1x1 RGBA implies 5 raw bytes; a stream inflating to 64 KiB
+    // of zeros (and one inflating to 6 bytes) are both refused.
+    let bomb = hostile_png(
+        std.compress.deflate.deflate_zlib(Vec.filled<u8>(65536, 0)), 1, 1)
+    assert decode_png(bomb) is .Err(_)
+    let spare = hostile_png(
+        std.compress.deflate.deflate_zlib(unhex("00ff0000ff00")), 1, 1)
+    assert decode_png(spare) is .Err(_)
+}
+
+test "audit03 box blur huge radius is bounded work" {
+    let img = unwrap_img(Image.solid(1, 1, rgba(10, 20, 30, 40)))
+    assert_px(unwrap_img(img.box_blur(1000000000)), 0, 0, 10, 20, 30, 40)
+    assert img.box_blur(18446744073709551615) is .Err(_)
+}
+
+test "audit04 ppm raw over maxval magic and comment shift rejected" {
+    let over = std.bytes.of_str("P6 1 1 1\n")
+    over.push(255); over.push(255); over.push(255)
+    assert decode_ppm(over) is .Err(_)
+    assert decode_ppm(std.bytes.of_str("P\u{0} 1 1 255 abc")) is .Err(_)
+    // Comment after maxval would shift the binary raster.
+    let shifted = std.bytes.of_str("P6 1 1 255 #comment\n")
+    shifted.push(1); shifted.push(2); shifted.push(3)
+    assert decode_ppm(shifted) is .Err(_)
+}
+
+test "audit05 png duplicate ihdr plte after idat trailing rejected" {
+    let png = unwrap_bytes(encode_png(gradient()))
+    assert decode_png(append_text(png.clone(), "payload")) is .Err(_)
+    assert png_metadata(append_text(png, "payload")) is .Err(_)
+    // PLTE after IDAT in an RGB image.
+    let out = unhex("89504e470d0a1a0a")
+    let ihdr = Vec.new<u8>()
+    put_u32be(mut ihdr, 1); put_u32be(mut ihdr, 1)
+    ihdr.push(8); ihdr.push(2); ihdr.push(0); ihdr.push(0); ihdr.push(0)
+    png_chunk(mut out, "IHDR", ihdr)
+    png_chunk(mut out, "IDAT",
+        std.compress.deflate.deflate_zlib(unhex("00ff0000")))
+    png_chunk(mut out, "PLTE", unhex("ff0000"))
+    png_chunk(mut out, "IEND", Vec.new<u8>())
+    assert decode_png(out) is .Err(_)
+    assert png_metadata(out) is .Err(_)
+}
+
+test "audit06 bmp32 reserved byte is opaque alpha mask honoured" {
+    // Plain BITMAPINFOHEADER 32bpp with reserved byte 0 (what
+    // ordinary writers emit) must decode opaque, not transparent.
+    let img = unwrap_img(Image.solid(1, 1, pixel(10, 20, 30)))
+    let bmp = unwrap_bytes(encode_bmp32(img))
+    // Strip the V4 header back to a 40-byte header file: rebuild
+    // by hand is clearer than patching offsets.
+    let plain = unhex("424d3a0000000000000036000000280000000100000001000000010020000000000004000000130b0000130b00000000000000000000")
+    plain.push(30); plain.push(20); plain.push(10); plain.push(0)
+    assert_px(unwrap_img(decode_bmp(plain)), 0, 0, 10, 20, 30, 255)
+    // The encoder's own V4 file declares the alpha mask, so a
+    // translucent pixel round-trips its alpha.
+    let ghost = unwrap_img(Image.solid(1, 1, rgba(10, 20, 30, 40)))
+    assert_px(unwrap_img(decode_bmp(
+        unwrap_bytes(encode_bmp32(ghost)))), 0, 0, 10, 20, 30, 40)
+    assert bmp.len() > 54
+    // Pixel offset overlapping the header is refused.
+    let overlap = unwrap_bytes(encode_bmp(gradient()))
+    overlap[10] = 14; overlap[11] = 0; overlap[12] = 0; overlap[13] = 0
+    assert decode_bmp(overlap) is .Err(_)
+    assert metadata(overlap) is .Err(_)
+}
+
+test "audit07 metadata caps dimensions and reports bmp depth" {
+    assert metadata(std.bytes.of_str("P6 9999 9999 255 x")) is .Err(_)
+    assert metadata(std.bytes.of_str("P6 2 2 65536 x")) is .Err(_)
+    // GIF canvas 0 and over-cap canvas are both refused.
+    assert metadata(unhex("47494638396100000100f00000")) is .Err(_)
+    assert metadata(unhex("474946383961ffff0100f00000")) is .Err(_)
+    // JPEG SOF segment length disagreeing with component count.
+    assert jpeg_metadata(unhex(
+        "ffd8ffc00008080100000104ffd9")) is .Err(_)
+}
+
+test "audit08 text keyword injection and bilinear alpha bleed" {
+    assert encode_png_with_text(gradient(), " a  b ", "x") is .Err(_)
+    assert encode_png_with_text(gradient(), "Title", "x\u{0}y") is .Err(_)
+    // Transparent red beside opaque blue: premultiplied bilinear
+    // must not bleed red into the result.
+    let img = unwrap_img(Image.new(2, 1))
+    img.set(0, 0, rgba(255, 0, 0, 0))
+    img.set(1, 0, rgba(0, 0, 255, 255))
+    let wide = unwrap_img(img.resize_bilinear(4, 1))
+    assert_px(wide, 1, 0, 0, 0, 255, 64)
+    assert_px(wide, 2, 0, 0, 0, 255, 191)
+}
+
+test "rumi batch4 text utf8 latin1 transcode and itxt validation" {
+    // Encoder: "é" (U+00E9) is stored as the single Latin-1 byte
+    // 0xE9 and metadata reports it back as UTF-8 "é", not "Ã©"/"?".
+    let png = unwrap_bytes(encode_png_with_text(
+        gradient(), "Title", "caf\u{e9}"))
+    let meta = unwrap_meta(png_metadata(png))
+    assert meta.text.len() == 1 && meta.text[0].1 == "caf\u{e9}"
+    // Beyond Latin-1 cannot live in tEXt: refused, not mojibake.
+    assert encode_png_with_text(gradient(), "Title",
+        "snowman \u{2603}") is .Err(_)
+    assert encode_png_with_text(gradient(), "Title",
+        "c1 \u{85}") is .Err(_)
+    // Decoder/metadata: a raw Latin-1 0xE9 tEXt byte reads as é;
+    // a C1 control byte (0x85) in tEXt is malformed.
+    let latin1 = std.bytes.of_str("Title")
+    latin1.push(0)
+    latin1.push(99); latin1.push(97); latin1.push(102); latin1.push(233)
+    let meta2 = unwrap_meta(png_metadata(
+        hostile_png_chunk("tEXt", latin1)))
+    assert meta2.text[0].1 == "caf\u{e9}"
+    let c1 = std.bytes.of_str("Title")
+    c1.push(0); c1.push(133)
+    assert decode_png(hostile_png_chunk("tEXt", c1)) is .Err(_)
+    assert png_metadata(hostile_png_chunk("tEXt", c1)) is .Err(_)
+    // iTXt is UTF-8 by spec: invalid sequences, overlong forms
+    // and surrogates are refused; valid UTF-8 passes.
+    let bad = std.bytes.of_str("Comment")
+    bad.push(0); bad.push(0); bad.push(0); bad.push(0); bad.push(0)
+    bad.push(255); bad.push(254)
+    assert decode_png(hostile_png_chunk("iTXt", bad)) is .Err(_)
+    assert png_metadata(hostile_png_chunk("iTXt", bad.clone())) is .Err(_)
+    let overlong = std.bytes.of_str("Comment")
+    overlong.push(0); overlong.push(0); overlong.push(0)
+    overlong.push(0); overlong.push(0)
+    overlong.push(192); overlong.push(175)
+    assert decode_png(hostile_png_chunk("iTXt", overlong)) is .Err(_)
+    let good = std.bytes.of_str("Comment")
+    good.push(0); good.push(0); good.push(0); good.push(0); good.push(0)
+    let snow = std.bytes.of_str("snowman \u{2603}")
+    let i: u64 = 0
+    loop {
+        if i >= snow.len() { break }
+        good.push(snow[i])
+        i = i + 1
+    }
+    assert decode_png(hostile_png_chunk("iTXt", good)) is .Ok(_)
+}

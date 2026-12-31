@@ -5,7 +5,21 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
-## [0.1.0] - 2026-12-31
+- Audit 2026-12-31 fixer round (BLOODSTACK-IMAGE-01..08 + Rumi
+  Batch4 P2): pixel cap lowered from 268435456 (1 GiB RGBA) to
+  16777216 pixels / 32768 per axis (64 MiB RGBA) so decoder peak
+  memory (input + inflated raster + output) stays bounded;
+  metadata readers enforce the same dimension cap. BMP 32bpp
+  reserved byte now reads as opaque unless an explicit alpha
+  mask declares it, and `encode_bmp32` writes a BITMAPV4HEADER
+  with standard masks. PNG `tEXt` is treated as Latin-1 end to
+  end (UTF-8 transcoded on encode, Latin-1 transcoded back in
+  metadata, C1 controls rejected, beyond-Latin-1 refused);
+  `iTXt` is validated as strict UTF-8. Bilinear resize is
+  alpha-premultiplied. BMP metadata reports palette bit depth.
+  Breaking: images over the new cap, `tEXt` text beyond Latin-1,
+  and BMP32 files relying on reserved-byte alpha now error or
+  read opaque.
 
 - Audit fix (pinned by tests): a two-byte Netpbm magic such as
   `P\0`/`P ` is an error, not a `u8` underflow trap, and binary
@@ -65,7 +79,7 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   end-of-bitmap escape, and image-size agreement; a Netpbm kind
   byte below '0' is an error instead of a trap, and 16-bit
   `maxval` 65535 samples are pinned by tests. Resize output keeps
-  the shared 268435456-pixel cap with no ratio limit (documented
+  the shared pixel cap with no ratio limit (documented
   decision: destination dimensions are the caller's choice).
   Breaking: `Metadata` gains `animated`, `frames` and `arithmetic`
   fields; APNG no longer decodes as a static image; PNGs with
@@ -125,6 +139,8 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   reader accepted now return errors (including `format_name`
   returning `""` for them).
 
+## [0.1.0] - 2026-12-31
+
 ### Added
 
 - RGBA `Image` buffer with crop, nearest and bilinear resize,
@@ -139,13 +155,5 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 - Header metadata for PNG and JPEG (dimensions, density, EXIF
   orientation, text/comments, chunk/marker lists), plus BMP,
   PPM/PGM and GIF headers, behind one `metadata()` sniffer.
-
-### Known limitations
-
-- JPEG and GIF support is header/metadata parsing only; pixel decoding
-  covers PPM/PGM, BMP, and PNG. APNG is reported by metadata and
-  rejected by the PNG decoder rather than flattened.
-- PNG encoding is 8-bit RGB/RGBA (with optional `tEXt`); other colour
-  types and bit depths decode but do not encode.
 
 Tested with Blood toolchain 0.0.28.

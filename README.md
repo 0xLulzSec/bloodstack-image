@@ -15,24 +15,6 @@ No release tag exists yet for this package (local development version 0.1.0), so
 Dep { name: "bloodstack_image", source: .Path { path: "../bloodstack-image" }, caps: [] }
 ```
 
-Path dependencies must be workspace members: put a `workspace.blood`
-at the common ancestor of your project and the clone, declaring both
-(a bare `../bloodstack-image` path dependency without it is refused by the
-toolchain):
-
-```blood
-Workspace {
-    members: ["app", "bloodstack-image"]
-    toolchain: "0.0.28"
-}
-```
-
-That is, `app/` (your project; replace `app` with its directory name)
-sits next to `bloodstack-image/` under that ancestor, and the `Dep` above goes in
-`app/package.blood`. If your layout differs, adjust the member names
-and the `Dep` path together so both still resolve to workspace members.
-
-
 ## Quick start
 
 ```blood
@@ -74,8 +56,10 @@ and `rgba()` constructors.
 | `img.set(x, y, p)` | `bool`, false outside |
 | `img.is_valid()` / `img.pixel_count()` | Shape checks |
 
-Sizes are capped at 268,435,456 pixels so a hostile header cannot
-ask for an unbounded allocation. Decoders validate dimensions and
+Sizes are capped at 16,777,216 pixels (64 MiB of RGBA) and 32,768
+per axis so a hostile header cannot ask for a gigabyte-scale
+allocation; decoders hold the compressed input and inflated raster
+alongside the output, so the cap bounds the sum. Decoders validate dimensions and
 raster presence before allocating that buffer, and `is_valid()`
 re-checks the cap before multiplying, so a hand-built `Image` with
 overflow dimensions is rejected rather than trapping. Every
@@ -93,14 +77,14 @@ Each transform returns a new `Image` and leaves the source alone.
 |---|---|
 | `img.crop(x, y, w, h)` | Rectangle fully inside the image, else an error |
 | `img.resize_nearest(w, h)` | Nearest neighbour, centre-aligned sampling |
-| `img.resize_bilinear(w, h)` | Bilinear interpolation, edges clamped, alpha interpolated too |
+| `img.resize_bilinear(w, h)` | Bilinear interpolation, edges clamped, colours premultiplied by alpha (no transparent-pixel colour bleed) |
 | `img.grayscale()` | Rec. 601 luma `(299R + 587G + 114B) / 1000`, alpha preserved |
 | `img.box_blur(radius)` | Separable sliding-window box blur, border pixels clamp; radius 0 copies, radius above 10^12 is an error, cost is O(pixels) at any radius |
 | `img.invert()` | Colour channels inverted, alpha preserved |
 | `img.flip_horizontal()` / `img.flip_vertical()` | Mirror flips |
 
 Resize cap decision: resize output is capped by the same
-268,435,456-pixel limit as every `Image` (1 GiB of RGBA), with no
+16,777,216-pixel limit as every `Image` (64 MiB of RGBA), with no
 separate lower cap and no source:output ratio limit. The
 destination dimensions are the caller's explicit choice, not a
 hostile header field, so a 1x1 source may upscale to the cap;
@@ -136,7 +120,11 @@ PPM/PGM decoder. The individual codecs are also callable directly.
   `BI_RGB` may be bottom-up or top-down; RLE streams are bottom-up
   by definition and a top-down RLE header is an error.
 - Encode 24-bit (`encode_bmp`, alpha dropped) or 32-bit
-  (`encode_bmp32`, alpha byte preserved), bottom-up.
+  (`encode_bmp32`, `BITMAPV4HEADER` with standard BGR+A masks so
+  alpha is declared, not reserved), bottom-up. When decoding, the
+  fourth byte of a plain 40-byte-header 32bpp image is reserved
+  and reads as opaque; it is alpha only under an explicit alpha
+  mask.
 - Bitfield and other compressions return an error naming the
   compression value, as does an RLE compression paired with the
   wrong depth; other depths (1/16bpp) are rejected by name. RLE
@@ -208,11 +196,16 @@ PPM/PGM decoder. The individual codecs are also callable directly.
   the raster the header implies, and the inflated length must
   match exactly: a small file expanding past its own dimensions
   is a decompression bomb and is rejected. Legitimate rasters
-  larger than the stdlib's 64 MiB default inflate cap decode up
-  to the pixel cap.
+  rasters up to the pixel cap decode (the cap bounds the inflated
+  raster to about 128 MiB for 16-bit RGBA).
 - `encode_png_with_text` keywords must be printable ASCII with no
   leading, trailing or consecutive spaces, and text may not carry
   NUL or control characters (newline excepted) or exceed 1 MiB.
+  `tEXt` text is Latin-1: characters up to U+00FF are transcoded
+  from UTF-8 to single Latin-1 bytes (`é` round-trips through
+  metadata as `é`), and characters beyond Latin-1 are refused
+  rather than stored as mojibake. `iTXt` text is validated as
+  strict UTF-8 (no overlong forms or surrogates) in both paths.
 
 ### JPEG and GIF
 
