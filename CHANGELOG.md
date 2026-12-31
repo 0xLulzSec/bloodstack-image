@@ -5,6 +5,8 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-31
+
 - Audit fix (pinned by tests): a two-byte Netpbm magic such as
   `P\0`/`P ` is an error, not a `u8` underflow trap, and binary
   (8/16-bit) and ASCII samples above `maxval` are all rejected.
@@ -123,8 +125,6 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   reader accepted now return errors (including `format_name`
   returning `""` for them).
 
-## [0.1.0] - 2026-12-31
-
 ### Added
 
 - RGBA `Image` buffer with crop, nearest and bilinear resize,
@@ -139,5 +139,13 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 - Header metadata for PNG and JPEG (dimensions, density, EXIF
   orientation, text/comments, chunk/marker lists), plus BMP,
   PPM/PGM and GIF headers, behind one `metadata()` sniffer.
+
+### Known limitations
+
+- JPEG and GIF support is header/metadata parsing only; pixel decoding
+  covers PPM/PGM, BMP, and PNG. APNG is reported by metadata and
+  rejected by the PNG decoder rather than flattened.
+- PNG encoding is 8-bit RGB/RGBA (with optional `tEXt`); other colour
+  types and bit depths decode but do not encode.
 
 Tested with Blood toolchain 0.0.28.
