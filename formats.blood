@@ -82,7 +82,14 @@ pub fn decode_ppm(data: Vec<u8>) -> Result<Image, str> {
     }
     let kind = data[1]
     if kind != 54 && kind != 51 && kind != 53 && kind != 50 {
-        return .Err("unsupported Netpbm type P${(kind - 48).to_u64()} (supported: P6, P3, P5, P2)")
+        // Do not compute kind - 48 here: a kind byte below '0'
+        // (e.g. "P\n...") would underflow and trap on hostile input.
+        return .Err("unsupported Netpbm type (supported: P6, P3, P5, P2)")
+    }
+    // The magic must be followed by whitespace: "P61 1 ..." is not
+    // a P6 header with width 1, however a lenient tokeniser reads it.
+    if data.len() < 3 || !is_netpbm_space(data[2]) {
+        return .Err("not a Netpbm image: magic not followed by whitespace")
     }
     let colour = kind == 54 || kind == 51
     let binary = kind == 54 || kind == 53
@@ -111,51 +118,95 @@ pub fn decode_ppm(data: Vec<u8>) -> Result<Image, str> {
     if maxv == 0 || maxv > 65535 {
         return .Err("Netpbm maxval ${maxv} is outside 1..65535")
     }
-    let made = Image.new(w, h)
-    if made is .Err(msg) { return .Err(msg.clone()) }
-    let img = match made { .Ok(v) => v, .Err(_) => Image {} }
+    // Dimension cap first, allocation last: a tiny file claiming
+    // 16384x16384 must fail on its truncated raster, not after
+    // allocating a gigabyte of RGBA.
+    let checked = checked_pixel_bytes(w, h)
+    if checked is .Err(msg) { return .Err(msg.clone()) }
     let samples = w * h * channels
 
     if binary {
-        // Exactly one whitespace byte separates header and raster.
-        let start = max_tok.1 + 1
-        if start > data.len() {
-            return .Err("truncated Netpbm raster")
+        // Exactly one whitespace byte separates header and raster
+        // (a CRLF pair counts as that one separator). Anything else
+        // -- a comment glued to maxval, say -- would shift the
+        // raster relative to other parsers, so it is an error.
+        let sep_at = max_tok.1
+        if sep_at >= data.len() || !is_netpbm_space(data[sep_at]) {
+            return .Err("Netpbm raster must follow a single whitespace byte after maxval")
+        }
+        let start = sep_at + 1
+        if data[sep_at] == 13 && start < data.len() && data[start] == 10 {
+            start = start + 1
         }
         let bytes_per: u64 = if maxv < 256 { 1 } else { 2 }
-        if data.len() - start < samples * bytes_per {
-            return .Err("truncated Netpbm raster: need ${samples * bytes_per} bytes, have ${data.len() - start}")
+        let need = samples * bytes_per
+        if start > data.len() || data.len() - start < need {
+            return .Err("truncated Netpbm raster: need ${need} bytes")
         }
+        // Trailing non-whitespace is a second payload hiding behind
+        // the image (polyglot), not part of this format.
+        let tail = start + need
+        loop {
+            if tail >= data.len() { break }
+            if !is_netpbm_space(data[tail]) {
+                return .Err("trailing data after Netpbm raster")
+            }
+            tail = tail + 1
+        }
+        let made = Image.new(w, h)
+        if made is .Err(msg) { return .Err(msg.clone()) }
+        let img = match made { .Ok(v) => v, .Err(_) => Image {} }
         let i: u64 = 0
         loop {
             if i >= samples { break }
             let at = start + i * bytes_per
             let raw = if bytes_per == 1 { data[at].to_u64() } else { rd_u16be(data, at) }
-            ppm_store(mut img, i, channels, scale_sample(raw, maxv))
-            i = i + 1
-        }
-    } else {
-        let at = max_tok.1
-        let i: u64 = 0
-        loop {
-            if i >= samples { break }
-            let tok_r = ppm_token(data, at)
-            if tok_r is .Err(msg) {
-                return .Err("truncated Netpbm ASCII raster at sample ${i}: ${msg}")
-            }
-            let tok: (str, u64) = match tok_r { .Ok(v) => v, .Err(_) => ("", at) }
-            let value = parse_header_u64(tok.0)
-            if value is .None {
-                return .Err("bad Netpbm ASCII sample '${tok.0}'")
-            }
-            let raw = value ?? 0
             if raw > maxv {
                 return .Err("Netpbm sample ${raw} exceeds maxval ${maxv}")
             }
             ppm_store(mut img, i, channels, scale_sample(raw, maxv))
-            at = tok.1
             i = i + 1
         }
+        return .Ok(img)
+    }
+    // ASCII: validate every sample (and that nothing follows them)
+    // before allocating, then parse again into the image.
+    let scan = max_tok.1
+    let i: u64 = 0
+    loop {
+        if i >= samples { break }
+        let tok_r = ppm_token(data, scan)
+        if tok_r is .Err(msg) {
+            return .Err("truncated Netpbm ASCII raster at sample ${i}: ${msg}")
+        }
+        let tok: (str, u64) = match tok_r { .Ok(v) => v, .Err(_) => ("", scan) }
+        let value = parse_header_u64(tok.0)
+        if value is .None {
+            return .Err("bad Netpbm ASCII sample '${tok.0}'")
+        }
+        let raw = value ?? 0
+        if raw > maxv {
+            return .Err("Netpbm sample ${raw} exceeds maxval ${maxv}")
+        }
+        scan = tok.1
+        i = i + 1
+    }
+    if ppm_token(data, scan) is .Ok(_) {
+        return .Err("trailing data after Netpbm raster")
+    }
+    let made = Image.new(w, h)
+    if made is .Err(msg) { return .Err(msg.clone()) }
+    let img = match made { .Ok(v) => v, .Err(_) => Image {} }
+    let at = max_tok.1
+    let j: u64 = 0
+    loop {
+        if j >= samples { break }
+        let tok_r = ppm_token(data, at)
+        let tok: (str, u64) = match tok_r { .Ok(v) => v, .Err(_) => ("0", at) }
+        let raw = parse_header_u64(tok.0) ?? 0
+        ppm_store(mut img, j, channels, scale_sample(raw, maxv))
+        at = tok.1
+        j = j + 1
     }
     .Ok(img)
 }
@@ -172,6 +223,10 @@ fn ppm_store(mut img: Image, sample_index: u64, channels: u64, value: u64) {
         img.pixels[sample_index * 4 + 2] = value.to_u8()
         img.pixels[sample_index * 4 + 3] = 255
     }
+}
+
+fn is_netpbm_space(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
 }
 
 fn scale_sample(raw: u64, maxval: u64) -> u64 {
@@ -204,6 +259,9 @@ fn ppm_token(data: Vec<u8>, from: u64) -> Result<(str, u64), str> {
         i = i + 1
     }
     if start == i { return .Err("unexpected end of Netpbm header") }
+    // Header fields and samples are short numbers; refuse to copy
+    // an unbounded token out of a hostile file.
+    if i - start > 32 { return .Err("Netpbm token is implausibly long") }
     .Ok((bytes_to_str(data, start, i), i))
 }
 
@@ -268,18 +326,28 @@ pub fn encode_pgm(img: Image) -> Result<Vec<u8>, str> {
 
 // ---------- BMP ----------
 
-// Decode uncompressed BMP (BI_RGB) at 8 bits per pixel with a
-// palette, or 24/32 bits per pixel direct colour. Both bottom-up
-// and top-down row orders work. RLE-compressed and bitfield BMPs
-// return an error naming the compression value.
+// Decode BMP at 4/8 bits per pixel with a palette (uncompressed
+// BI_RGB, or RLE4/RLE8), or 24/32 bits per pixel direct colour.
+// Both bottom-up and top-down row orders work for BI_RGB; RLE
+// streams are bottom-up by definition. Bitfield and other
+// compressions return an error naming the compression value, as
+// does an RLE compression paired with the wrong depth.
 pub fn decode_bmp(data: Vec<u8>) -> Result<Image, str> {
     if data.len() < 54 || data[0] != 66 || data[1] != 77 {
         return .Err("not a BMP image: bad magic or truncated header")
     }
     let data_offset = rd_u32le(data, 10)
     let dib_size = rd_u32le(data, 14)
-    if dib_size < 40 {
+    if dib_size != 40 && dib_size != 52 && dib_size != 56
+        && dib_size != 108 && dib_size != 124 {
         return .Err("unsupported BMP DIB header size ${dib_size} (need BITMAPINFOHEADER or later)")
+    }
+    if rd_u32le(data, 6) != 0 {
+        return .Err("BMP reserved header field is not zero")
+    }
+    let file_size = rd_u32le(data, 2)
+    if file_size != 0 && file_size != data.len() {
+        return .Err("BMP file size field ${file_size} disagrees with ${data.len()} bytes present")
     }
     if 14 + dib_size > data.len() {
         return .Err("truncated BMP DIB header")
@@ -292,11 +360,17 @@ pub fn decode_bmp(data: Vec<u8>) -> Result<Image, str> {
     if planes != 1 {
         return .Err("BMP plane count ${planes} is not 1")
     }
-    if compression != 0 {
-        return .Err("unsupported BMP compression ${compression} (only uncompressed BI_RGB)")
+    if (compression == 1 && bpp != 8) || (compression == 2 && bpp != 4) {
+        return .Err("BMP RLE compression ${compression} does not match depth ${bpp} bits per pixel")
     }
-    if bpp != 8 && bpp != 24 && bpp != 32 {
-        return .Err("unsupported BMP depth ${bpp} bits per pixel (supported: 8 palette, 24, 32)")
+    if compression != 0 && compression != 1 && compression != 2 {
+        return .Err("unsupported BMP compression ${compression} (supported: BI_RGB, BI_RLE8, BI_RLE4)")
+    }
+    if bpp != 4 && bpp != 8 && bpp != 24 && bpp != 32 {
+        return .Err("unsupported BMP depth ${bpp} bits per pixel (supported: 4/8 palette, 24, 32)")
+    }
+    if compression != 0 && height_signed < 0 {
+        return .Err("BMP RLE image is top-down; RLE streams are bottom-up")
     }
     if width_signed <= 0 || height_signed == 0 {
         return .Err("BMP dimensions ${width_signed}x${height_signed} are not usable")
@@ -304,26 +378,114 @@ pub fn decode_bmp(data: Vec<u8>) -> Result<Image, str> {
     let top_down = height_signed < 0
     let w = width_signed.to_u64()
     let h = if top_down { (-height_signed).to_u64() } else { height_signed.to_u64() }
-    let made = Image.new(w, h)
-    if made is .Err(msg) { return .Err(msg.clone()) }
-    let img = match made { .Ok(v) => v, .Err(_) => Image {} }
+    // Cap and raster presence before allocation: a header-only file
+    // claiming a huge canvas must not allocate it first.
+    let checked = checked_pixel_bytes(w, h)
+    if checked is .Err(msg) { return .Err(msg.clone()) }
 
-    // Palette for 8bpp sits right after the DIB header.
+    // Palette for 4/8bpp sits right after the DIB header.
     let palette_at = 14 + dib_size
-    let palette_count = if bpp == 8 {
+    let palette_max: u64 = if bpp <= 8 { 1 << bpp } else { 0 }
+    let palette_count = if bpp <= 8 {
         let declared = rd_u32le(data, 46)
-        if declared == 0 || declared > 256 { 256 } else { declared }
+        if declared > palette_max {
+            return .Err("BMP palette declares ${declared} entries, more than ${palette_max}")
+        }
+        if declared == 0 { palette_max } else { declared }
     } else {
         0
     }
-    if bpp == 8 && palette_at + palette_count * 4 > data.len() {
+    if bpp <= 8 && palette_at + palette_count * 4 > data.len() {
         return .Err("truncated BMP palette")
     }
 
     let stride = ((bpp * w + 31) / 32) * 4
-    if data_offset > data.len() || stride * h > data.len() - data_offset {
+    // Pixel data may not overlap the headers or palette (a parser
+    // differential: other readers start elsewhere), and the file
+    // must end where the pixels end -- trailing bytes are a second
+    // payload, not BMP.
+    let pixels_at = palette_at + palette_count * 4
+    if bpp > 8 && rd_u32le(data, 46) != 0 {
+        return .Err("BMP ${bpp}bpp image declares a palette it cannot use")
+    }
+    // No gap either: bytes between header/palette and pixels are a
+    // hidden payload other parsers would skip, exactly like
+    // trailing data. An 8bpp file may carry more palette entries
+    // than it declares used, up to the full 256, so its offset may
+    // sit anywhere in that entry-aligned range.
+    if bpp <= 8 {
+        if data_offset < pixels_at
+            || data_offset > palette_at + palette_max * 4
+            || (data_offset - palette_at) % 4 != 0 {
+            return .Err("BMP pixel data offset ${data_offset} does not follow the palette at ${palette_at}")
+        }
+    } else if data_offset != pixels_at {
+        return .Err("BMP pixel data offset ${data_offset} does not follow the header at ${pixels_at}")
+    }
+    if data_offset > data.len() {
         return .Err("truncated BMP pixel data")
     }
+    // Palette entries are RGBQUADs whose fourth byte is reserved
+    // and must be zero. This decoder reads it as neither alpha
+    // nor colour, so a nonzero byte is either a hidden payload
+    // (one byte per entry, up to 256) or alpha another reader
+    // honours -- different pictures from the same bytes. Every
+    // entry present up to the pixel data is checked, including
+    // entries past the declared-used count.
+    if bpp <= 8 {
+        let entry_at = palette_at
+        loop {
+            if entry_at >= data_offset { break }
+            if data[entry_at + 3] != 0 {
+                return .Err("BMP palette entry reserved byte is not zero")
+            }
+            entry_at = entry_at + 4
+        }
+    }
+    // BITMAPV4/V5 headers carry channel masks. This decoder reads
+    // the fixed BGR(A) byte order, so masks naming any other
+    // order (or overlapping each other) would make a mask-aware
+    // reader see different colours from the same bytes; only the
+    // standard masks (or all-zero, meaning the default) pass.
+    if dib_size >= 52 {
+        let mask_r = rd_u32le(data, 54)
+        let mask_g = rd_u32le(data, 58)
+        let mask_b = rd_u32le(data, 62)
+        let mask_a = if dib_size >= 56 { rd_u32le(data, 66) } else { 0 }
+        let masks_zero = mask_r == 0 && mask_g == 0 && mask_b == 0
+            && mask_a == 0
+        let masks_standard = bpp >= 24
+            && mask_r == 16711680 && mask_g == 65280 && mask_b == 255
+            && (mask_a == 0 || mask_a == 4278190080)
+        if !masks_zero && !masks_standard {
+            return .Err("unsupported BMP channel masks ${mask_r}/${mask_g}/${mask_b}/${mask_a} for ${bpp}bpp")
+        }
+    }
+    if compression != 0 {
+        // For RLE the image-size field is the stream length other
+        // parsers bound by; it must agree with the bytes present.
+        let stream_len = data.len() - data_offset
+        let size_image = rd_u32le(data, 34)
+        if size_image != stream_len {
+            return .Err("BMP RLE image size field ${size_image} disagrees with the ${stream_len}-byte stream present")
+        }
+        return decode_bmp_rle(data, data_offset, w, h, bpp,
+            palette_at, palette_count)
+    }
+    // The BI_RGB image-size field is not checked: writers in the
+    // wild fill it with unpadded or otherwise wrong values and
+    // every reader bounds the raster by stride and file length.
+    // (RLE above is stricter, because there the field is the
+    // stream length itself.)
+    if stride * h > data.len() - data_offset {
+        return .Err("truncated BMP pixel data")
+    }
+    if data.len() != data_offset + stride * h {
+        return .Err("trailing data after BMP pixel data")
+    }
+    let made = Image.new(w, h)
+    if made is .Err(msg) { return .Err(msg.clone()) }
+    let img = match made { .Ok(v) => v, .Err(_) => Image {} }
     let row: u64 = 0
     loop {
         if row >= h { break }
@@ -349,7 +511,13 @@ pub fn decode_bmp(data: Vec<u8>) -> Result<Image, str> {
                     a: data[at + 3].to_u64(),
                 })
             } else {
-                let index = data[row_at + x].to_u64()
+                let index = if bpp == 8 {
+                    data[row_at + x].to_u64()
+                } else if x % 2 == 0 {
+                    data[row_at + x / 2].to_u64() >> 4
+                } else {
+                    data[row_at + x / 2].to_u64() & 15
+                }
                 if index >= palette_count {
                     return .Err("BMP palette index ${index} exceeds ${palette_count} palette entries")
                 }
@@ -364,6 +532,127 @@ pub fn decode_bmp(data: Vec<u8>) -> Result<Image, str> {
             x = x + 1
         }
         row = row + 1
+    }
+    .Ok(img)
+}
+
+// RLE8 (compression 1, 8bpp) and RLE4 (compression 2, 4bpp)
+// stream decoding. The cursor starts at the bottom-left; encoded
+// runs, absolute runs and the end-of-line / end-of-bitmap / delta
+// escapes are the whole language. Runs may not cross a row or
+// leave the canvas (parsers disagree there: clip, wrap, or fail),
+// palette indices are checked, the end-of-bitmap escape is
+// required and must be the last bytes of the file, and pixels no
+// run touches take palette entry 0.
+fn decode_bmp_rle(data: Vec<u8>, data_offset: u64, w: u64, h: u64,
+                  bpp: u64, palette_at: u64,
+                  palette_count: u64) -> Result<Image, str> {
+    let fill = Pixel {
+        r: data[palette_at + 2].to_u64(),
+        g: data[palette_at + 1].to_u64(),
+        b: data[palette_at].to_u64(),
+        a: 255,
+    }
+    let made = Image.solid(w, h, fill)
+    if made is .Err(msg) { return .Err(msg.clone()) }
+    let img = match made { .Ok(v) => v, .Err(_) => Image {} }
+    let pos = data_offset
+    let x: u64 = 0
+    let y_bottom: u64 = 0
+    let ended = false
+    loop {
+        if pos + 2 > data.len() { break }
+        let count = data[pos].to_u64()
+        let value = data[pos + 1].to_u64()
+        pos = pos + 2
+        if count > 0 {
+            // Encoded run; RLE4 alternates the value's nibbles,
+            // high first.
+            if y_bottom >= h || x + count > w {
+                return .Err("BMP RLE run of ${count} at (${x}, ${y_bottom}) leaves the ${w}x${h} canvas")
+            }
+            let i: u64 = 0
+            loop {
+                if i >= count { break }
+                let index = if bpp == 8 { value }
+                    else if i % 2 == 0 { value >> 4 }
+                    else { value & 15 }
+                if index >= palette_count {
+                    return .Err("BMP palette index ${index} exceeds ${palette_count} palette entries")
+                }
+                let at = palette_at + index * 4
+                img.set(x + i, h - 1 - y_bottom, Pixel {
+                    r: data[at + 2].to_u64(),
+                    g: data[at + 1].to_u64(),
+                    b: data[at].to_u64(),
+                    a: 255,
+                })
+                i = i + 1
+            }
+            x = x + count
+        } else if value == 0 {
+            // End of line.
+            x = 0
+            y_bottom = y_bottom + 1
+            if y_bottom > h {
+                return .Err("BMP RLE end-of-line past the last row")
+            }
+        } else if value == 1 {
+            ended = true
+            break
+        } else if value == 2 {
+            // Delta escape: move the cursor right and up.
+            if pos + 2 > data.len() {
+                return .Err("truncated BMP RLE delta escape")
+            }
+            let dx = data[pos].to_u64()
+            let dy = data[pos + 1].to_u64()
+            pos = pos + 2
+            if x + dx > w || y_bottom + dy > h {
+                return .Err("BMP RLE delta (${dx}, ${dy}) leaves the ${w}x${h} canvas")
+            }
+            x = x + dx
+            y_bottom = y_bottom + dy
+        } else {
+            // Absolute run of `value` literal indices, padded to
+            // an even byte count.
+            let n = value
+            if y_bottom >= h || x + n > w {
+                return .Err("BMP RLE absolute run of ${n} at (${x}, ${y_bottom}) leaves the ${w}x${h} canvas")
+            }
+            let bytes_needed = if bpp == 8 { n } else { (n + 1) / 2 }
+            let padded = ((bytes_needed + 1) / 2) * 2
+            if pos + padded > data.len() {
+                return .Err("truncated BMP RLE absolute run")
+            }
+            let i: u64 = 0
+            loop {
+                if i >= n { break }
+                let byte = data[pos + if bpp == 8 { i } else { i / 2 }].to_u64()
+                let index = if bpp == 8 { byte }
+                    else if i % 2 == 0 { byte >> 4 }
+                    else { byte & 15 }
+                if index >= palette_count {
+                    return .Err("BMP palette index ${index} exceeds ${palette_count} palette entries")
+                }
+                let at = palette_at + index * 4
+                img.set(x + i, h - 1 - y_bottom, Pixel {
+                    r: data[at + 2].to_u64(),
+                    g: data[at + 1].to_u64(),
+                    b: data[at].to_u64(),
+                    a: 255,
+                })
+                i = i + 1
+            }
+            pos = pos + padded
+            x = x + n
+        }
+    }
+    if !ended {
+        return .Err("BMP RLE stream has no end-of-bitmap escape")
+    }
+    if pos != data.len() {
+        return .Err("trailing data after BMP RLE end-of-bitmap escape")
     }
     .Ok(img)
 }
@@ -478,6 +767,72 @@ fn is_png(data: Vec<u8>) -> bool {
         && data[4] == 13 && data[5] == 10 && data[6] == 26 && data[7] == 10
 }
 
+fn png_chunk_name_ok(data: Vec<u8>, at: u64) -> bool {
+    let i: u64 = 0
+    loop {
+        if i >= 4 { break }
+        let b = data[at + i]
+        let letter = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+        if !letter { return false }
+        i = i + 1
+    }
+    true
+}
+
+// A tEXt/zTXt keyword: 1..79 printable Latin-1 bytes, no leading,
+// trailing or consecutive spaces. Anything else is how a metadata
+// value smuggles a newline or a second field into a later reader.
+fn png_keyword_ok(data: Vec<u8>, from: u64, to: u64) -> bool {
+    if to <= from || to - from > 79 { return false }
+    let i = from
+    loop {
+        if i >= to { break }
+        let b = data[i]
+        if !((b >= 32 && b <= 126) || b >= 161) { return false }
+        if b == 32 && (i == from || i + 1 >= to || data[i + 1] == 32) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+fn png_text_chunk_ok(data: Vec<u8>, body_at: u64, length: u64) -> bool {
+    let nul = find_byte(data, body_at, body_at + length, 0)
+    if nul >= body_at + length { return false }
+    if !png_keyword_ok(data, body_at, nul) { return false }
+    let i = nul + 1
+    loop {
+        if i >= body_at + length { break }
+        let b = data[i]
+        if (b < 32 && b != 10) || b == 127 { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn png_ztxt_chunk_ok(data: Vec<u8>, body_at: u64, length: u64) -> bool {
+    let nul = find_byte(data, body_at, body_at + length, 0)
+    if nul + 1 >= body_at + length { return false }
+    // Keyword, NUL, then compression method 0 (deflate); the
+    // compressed text itself is never inflated here.
+    png_keyword_ok(data, body_at, nul) && data[nul + 1] == 0
+}
+
+// Inflated/plain text body: no controls except newline (and tab
+// in iTXt UTF-8 text is still a control here; encoders that emit
+// it are rare and a log reader is the consumer that matters).
+fn png_text_bytes_ok(text: Vec<u8>) -> bool {
+    let i: u64 = 0
+    loop {
+        if i >= text.len() { break }
+        let b = text[i]
+        if (b < 32 && b != 10) || b == 127 { return false }
+        i = i + 1
+    }
+    true
+}
+
 // Decode PNG: colour types 0 (greyscale), 2 (RGB), 3 (palette),
 // 4 (greyscale+alpha) and 6 (RGBA); bit depths 1/2/4/8 for
 // greyscale and palette, 8/16 for the rest (16-bit samples keep
@@ -485,6 +840,404 @@ fn is_png(data: Vec<u8>) -> bool {
 // are honoured, chunk CRCs are verified, and the zlib stream is
 // inflated with the standard library. Interlaced (Adam7) images
 // return an error rather than a partial picture.
+// ---------- PNG ancillary / APNG / iCCP validation ----------
+//
+// One state machine shared by decode_png and png_metadata, so the
+// two can never disagree about chunk order: known ancillary chunks
+// have spec-mandated positions (colour chunks before PLTE/IDAT,
+// bKGD/hIST/tRNS/pHYs/sPLT before IDAT, PLTE before bKGD/hIST/
+// tRNS), most are singletons, and their lengths and fields are
+// validated for the colour type. A chunk a lenient parser ignores
+// in the wrong place is exactly how a checker and a decoder end
+// up seeing different images. Unknown ancillary chunks are still
+// skipped, as the spec requires.
+
+struct PngAncillary {
+    width: u64 = 0,
+    height: u64 = 0,
+    bit_depth: u64 = 0,
+    color_type: u64 = 999,
+    seen_plte: bool = false,
+    palette_entries: u64 = 0,
+    seen_idat: bool = false,
+    seen_trns: bool = false,
+    seen_bkgd: bool = false,
+    seen_hist: bool = false,
+    seen_chrm: bool = false,
+    seen_gama: bool = false,
+    seen_iccp: bool = false,
+    seen_srgb: bool = false,
+    seen_sbit: bool = false,
+    seen_phys: bool = false,
+    seen_time: bool = false,
+    text_bytes: u64 = 0,
+    seen_actl: bool = false,
+    actl_frames: u64 = 0,
+    fctl_count: u64 = 0,
+    next_seq: u64 = 0,
+}
+
+// Validate one chunk (CRC already checked by the caller, body
+// inside data) and advance the ordering state.
+fn png_ancillary_check(mut st: PngAncillary, data: Vec<u8>,
+                       pos: u64, length: u64) -> Result<bool, str> {
+    let name = bytes_to_str(data, pos + 4, pos + 8)
+    let body_at = pos + 8
+    if name == "IHDR" {
+        if length == 13 {
+            st.width = rd_u32be(data, body_at)
+            st.height = rd_u32be(data, body_at + 4)
+            st.bit_depth = data[body_at + 8].to_u64()
+            st.color_type = data[body_at + 9].to_u64()
+        }
+        return .Ok(true)
+    }
+    if name == "IDAT" {
+        if st.color_type == 3 && !st.seen_plte {
+            return .Err("palette PNG has no PLTE chunk before IDAT")
+        }
+        st.seen_idat = true
+        return .Ok(true)
+    }
+    if name == "IEND" {
+        if st.seen_actl && st.fctl_count != st.actl_frames {
+            return .Err("APNG acTL declares ${st.actl_frames} frames but ${st.fctl_count} fcTL chunks are present")
+        }
+        return .Ok(true)
+    }
+    if name == "PLTE" {
+        if st.seen_bkgd || st.seen_hist || st.seen_trns {
+            return .Err("PNG PLTE chunk must precede bKGD, hIST and tRNS")
+        }
+        if st.color_type == 0 || st.color_type == 4 {
+            return .Err("PNG PLTE chunk is not allowed for colour type ${st.color_type}")
+        }
+        if st.color_type == 3 && length / 3 > (1 << st.bit_depth) {
+            return .Err("PNG palette has more entries than bit depth ${st.bit_depth} allows")
+        }
+        st.seen_plte = true
+        st.palette_entries = length / 3
+        return .Ok(true)
+    }
+    // Colour chunks: before PLTE and IDAT, each at most once.
+    if name == "cHRM" || name == "gAMA" || name == "iCCP"
+        || name == "sBIT" || name == "sRGB" {
+        if st.seen_plte || st.seen_idat {
+            return .Err("PNG ${name} chunk must precede PLTE and IDAT")
+        }
+    }
+    if name == "cHRM" {
+        if st.seen_chrm { return .Err("duplicate PNG cHRM chunk") }
+        if length != 32 { return .Err("PNG cHRM length ${length} is not 32") }
+        st.seen_chrm = true
+    } else if name == "gAMA" {
+        if st.seen_gama { return .Err("duplicate PNG gAMA chunk") }
+        if length != 4 { return .Err("PNG gAMA length ${length} is not 4") }
+        // A gamma of zero is not a gamma: metadata would report
+        // it as 0, the same value as "no gAMA chunk", and a
+        // colour-managed reader dividing by it sees a different
+        // image from one that ignores the chunk.
+        if rd_u32be(data, body_at) == 0 {
+            return .Err("PNG gAMA value is zero")
+        }
+        st.seen_gama = true
+    } else if name == "sRGB" {
+        if st.seen_srgb { return .Err("duplicate PNG sRGB chunk") }
+        if st.seen_iccp {
+            return .Err("PNG sRGB and iCCP chunks are mutually exclusive")
+        }
+        if length != 1 || data[body_at] > 3 {
+            return .Err("PNG sRGB chunk is not one rendering-intent byte 0..3")
+        }
+        st.seen_srgb = true
+    } else if name == "sBIT" {
+        if st.seen_sbit { return .Err("duplicate PNG sBIT chunk") }
+        let want: u64 = if st.color_type == 0 { 1 }
+            else if st.color_type == 2 || st.color_type == 3 { 3 }
+            else if st.color_type == 4 { 2 }
+            else if st.color_type == 6 { 4 }
+            else { 0 }
+        if want == 0 || length != want {
+            return .Err("PNG sBIT length ${length} is invalid for colour type ${st.color_type}")
+        }
+        let limit = if st.color_type == 3 { 8 } else { st.bit_depth }
+        let i: u64 = 0
+        loop {
+            if i >= length { break }
+            let v = data[body_at + i].to_u64()
+            if v == 0 || v > limit {
+                return .Err("PNG sBIT value ${v} is outside 1..${limit}")
+            }
+            i = i + 1
+        }
+        st.seen_sbit = true
+    } else if name == "iCCP" {
+        if st.seen_iccp { return .Err("duplicate PNG iCCP chunk") }
+        if st.seen_srgb {
+            return .Err("PNG iCCP and sRGB chunks are mutually exclusive")
+        }
+        st.seen_iccp = true
+        // Profile name, NUL, compression method 0, zlib profile.
+        // The profile is inflated with a hard cap and its ICC
+        // header checked, so a tiny chunk cannot expand into an
+        // unbounded colour profile in a downstream consumer that
+        // trusts this file, and a forged profile cannot disagree
+        // with the one another parser extracts.
+        let nul = find_byte(data, body_at, body_at + length, 0)
+        if nul >= body_at + length || !png_keyword_ok(data, body_at, nul) {
+            return .Err("PNG iCCP profile name is not a valid keyword")
+        }
+        if nul + 2 > body_at + length {
+            return .Err("truncated PNG iCCP chunk")
+        }
+        if data[nul + 1] != 0 {
+            return .Err("unknown PNG iCCP compression method ${data[nul + 1].to_u64()}")
+        }
+        let compressed = data.slice(nul + 2, body_at + length)
+        let inflated = try std.compress.deflate.inflate_zlib(
+            compressed, std.compress.deflate.Options { max_out: 16777216 })
+        let profile = match inflated {
+            .Ok(v) => v,
+            .Err(_) => return .Err("PNG iCCP profile does not inflate within the 16777216-byte cap"),
+        }
+        if profile.len() < 128
+            || rd_u32be(profile, 0) != profile.len()
+            || bytes_to_str(profile, 36, 40) != "acsp" {
+            return .Err("PNG iCCP profile is not a well-formed ICC profile")
+        }
+    } else if name == "bKGD" || name == "hIST" || name == "tRNS"
+        || name == "pHYs" || name == "sPLT" {
+        if st.seen_idat {
+            return .Err("PNG ${name} chunk must precede IDAT")
+        }
+        if name == "bKGD" {
+            if st.seen_bkgd { return .Err("duplicate PNG bKGD chunk") }
+            st.seen_bkgd = true
+            let want: u64 = if st.color_type == 3 { 1 }
+                else if st.color_type == 0 || st.color_type == 4 { 2 }
+                else if st.color_type == 2 || st.color_type == 6 { 6 }
+                else { 0 }
+            if want == 0 || length != want {
+                return .Err("PNG bKGD length ${length} is invalid for colour type ${st.color_type}")
+            }
+            if st.color_type == 3 && st.seen_plte
+                && data[body_at].to_u64() >= st.palette_entries {
+                return .Err("PNG bKGD palette index exceeds the palette")
+            }
+            if st.color_type != 3 && st.bit_depth < 16 {
+                let limit = 1 << st.bit_depth
+                let i: u64 = 0
+                loop {
+                    if i + 1 >= length { break }
+                    if rd_u16be(data, body_at + i) >= limit {
+                        return .Err("PNG bKGD sample exceeds the bit depth")
+                    }
+                    i = i + 2
+                }
+            }
+        } else if name == "hIST" {
+            if st.seen_hist { return .Err("duplicate PNG hIST chunk") }
+            if !st.seen_plte {
+                return .Err("PNG hIST chunk has no preceding PLTE")
+            }
+            if length != 2 * st.palette_entries {
+                return .Err("PNG hIST length ${length} is not two bytes per palette entry")
+            }
+            st.seen_hist = true
+        } else if name == "tRNS" {
+            // Exact length for the colour type, and grey/RGB
+            // transparent samples inside the bit depth: a value
+            // like 256 at depth 8 is masked to 0 by some readers
+            // and never matches in others, so the same file would
+            // be transparent in one and opaque in the other.
+            let trns_ok = if st.color_type == 0 { length == 2 }
+                else if st.color_type == 2 { length == 6 }
+                else if st.color_type == 3 {
+                    length >= 1 && length <= st.palette_entries
+                } else { false }
+            if !trns_ok {
+                return .Err("PNG tRNS length ${length} is invalid for colour type ${st.color_type}")
+            }
+            if (st.color_type == 0 || st.color_type == 2)
+                && st.bit_depth < 16 {
+                let limit = 1 << st.bit_depth
+                let i: u64 = 0
+                loop {
+                    if i + 1 >= length { break }
+                    if rd_u16be(data, body_at + i) >= limit {
+                        return .Err("PNG tRNS sample exceeds the bit depth")
+                    }
+                    i = i + 2
+                }
+            }
+            st.seen_trns = true
+        } else if name == "pHYs" {
+            if st.seen_phys { return .Err("duplicate PNG pHYs chunk") }
+            if length != 9 { return .Err("PNG pHYs length ${length} is not 9") }
+            if data[body_at + 8] > 1 {
+                return .Err("unknown PNG pHYs unit ${data[body_at + 8].to_u64()}")
+            }
+            // Zero pixels per unit (or a zero aspect-ratio axis)
+            // is not a density: a reader converting size through
+            // it divides by zero or reports an infinite aspect,
+            // where a lenient reader reports no density at all.
+            if rd_u32be(data, body_at) == 0
+                || rd_u32be(data, body_at + 4) == 0 {
+                return .Err("PNG pHYs density is zero on an axis")
+            }
+            st.seen_phys = true
+        } else {
+            // sPLT: palette name, NUL, depth 8/16, whole entries.
+            let nul = find_byte(data, body_at, body_at + length, 0)
+            if nul >= body_at + length || !png_keyword_ok(data, body_at, nul) {
+                return .Err("PNG sPLT palette name is not a valid keyword")
+            }
+            if nul + 1 >= body_at + length {
+                return .Err("truncated PNG sPLT chunk")
+            }
+            let depth = data[nul + 1].to_u64()
+            if depth != 8 && depth != 16 {
+                return .Err("PNG sPLT sample depth ${depth} is not 8 or 16")
+            }
+            let entry = if depth == 8 { 6 } else { 10 }
+            let rest = body_at + length - (nul + 2)
+            if rest == 0 || rest % entry != 0 {
+                return .Err("PNG sPLT entries do not fill the chunk")
+            }
+        }
+    } else if name == "tEXt" || name == "zTXt" || name == "iTXt" {
+        // Text is capped at 1 MiB in total, inflated size for the
+        // compressed forms: a zTXt/iTXt chunk is a decompression
+        // bomb shape exactly like iCCP, and a checker that never
+        // inflates it blesses a file whose text extraction
+        // expands without bound downstream.
+        let text_len: u64 = 0
+        if name == "tEXt" {
+            if !png_text_chunk_ok(data, body_at, length) {
+                return .Err("malformed PNG tEXt chunk")
+            }
+            let nul = find_byte(data, body_at, body_at + length, 0)
+            text_len = body_at + length - (nul + 1)
+        } else if name == "zTXt" {
+            if !png_ztxt_chunk_ok(data, body_at, length) {
+                return .Err("malformed PNG zTXt chunk")
+            }
+            let nul = find_byte(data, body_at, body_at + length, 0)
+            let inflated = try std.compress.deflate.inflate_zlib(
+                data.slice(nul + 2, body_at + length),
+                std.compress.deflate.Options { max_out: 1048576 })
+            let text = match inflated {
+                .Ok(v) => v,
+                .Err(_) => return .Err("PNG zTXt text does not inflate within the 1048576-byte cap"),
+            }
+            if !png_text_bytes_ok(text) {
+                return .Err("PNG zTXt text carries control characters")
+            }
+            text_len = text.len()
+        } else {
+            let nul = find_byte(data, body_at, body_at + length, 0)
+            if nul >= body_at + length || !png_keyword_ok(data, body_at, nul) {
+                return .Err("PNG iTXt keyword is not a valid keyword")
+            }
+            if nul + 3 > body_at + length {
+                return .Err("truncated PNG iTXt chunk")
+            }
+            if data[nul + 1] > 1 || data[nul + 2] != 0 {
+                return .Err("PNG iTXt compression flag/method is invalid")
+            }
+            let lang_end = find_byte(data, nul + 3, body_at + length, 0)
+            if lang_end >= body_at + length {
+                return .Err("truncated PNG iTXt language tag")
+            }
+            let trans_end = find_byte(data, lang_end + 1, body_at + length, 0)
+            if trans_end >= body_at + length {
+                return .Err("truncated PNG iTXt translated keyword")
+            }
+            if data[nul + 1] == 1 {
+                let inflated = try std.compress.deflate.inflate_zlib(
+                    data.slice(trans_end + 1, body_at + length),
+                    std.compress.deflate.Options { max_out: 1048576 })
+                let text = match inflated {
+                    .Ok(v) => v,
+                    .Err(_) => return .Err("PNG iTXt text does not inflate within the 1048576-byte cap"),
+                }
+                if !png_text_bytes_ok(text) {
+                    return .Err("PNG iTXt text carries control characters")
+                }
+                text_len = text.len()
+            } else {
+                text_len = body_at + length - (trans_end + 1)
+                if !png_text_bytes_ok(
+                    data.slice(trans_end + 1, body_at + length)) {
+                    return .Err("PNG iTXt text carries control characters")
+                }
+            }
+        }
+        st.text_bytes = st.text_bytes + text_len
+        if st.text_bytes > 1048576 {
+            return .Err("PNG text metadata exceeds 1048576 bytes")
+        }
+    } else if name == "tIME" {
+        if st.seen_time { return .Err("duplicate PNG tIME chunk") }
+        if length != 7 { return .Err("PNG tIME length ${length} is not 7") }
+        let month = data[body_at + 2].to_u64()
+        let day = data[body_at + 3].to_u64()
+        let hour = data[body_at + 4].to_u64()
+        let minute = data[body_at + 5].to_u64()
+        let second = data[body_at + 6].to_u64()
+        if month < 1 || month > 12 || day < 1 || day > 31
+            || hour > 23 || minute > 59 || second > 60 {
+            return .Err("PNG tIME chunk is not a valid date/time")
+        }
+        st.seen_time = true
+    } else if name == "acTL" {
+        // APNG animation control: before IDAT, unique, at least
+        // one frame. Metadata reports the animation; the decoder
+        // refuses it rather than silently returning the static
+        // default image a browser would animate past.
+        if st.seen_actl { return .Err("duplicate APNG acTL chunk") }
+        if st.seen_idat { return .Err("APNG acTL chunk must precede IDAT") }
+        if length != 8 { return .Err("APNG acTL length ${length} is not 8") }
+        st.actl_frames = rd_u32be(data, body_at)
+        if st.actl_frames == 0 {
+            return .Err("APNG acTL declares zero frames")
+        }
+        st.seen_actl = true
+    } else if name == "fcTL" {
+        if !st.seen_actl {
+            return .Err("APNG fcTL chunk without a preceding acTL")
+        }
+        if length != 26 { return .Err("APNG fcTL length ${length} is not 26") }
+        let seq = rd_u32be(data, body_at)
+        if seq != st.next_seq {
+            return .Err("APNG sequence number ${seq} is not the expected ${st.next_seq}")
+        }
+        st.next_seq = st.next_seq + 1
+        let fw = rd_u32be(data, body_at + 4)
+        let fh = rd_u32be(data, body_at + 8)
+        let fx = rd_u32be(data, body_at + 12)
+        let fy = rd_u32be(data, body_at + 16)
+        if fw == 0 || fh == 0 || fx + fw > st.width || fy + fh > st.height {
+            return .Err("APNG frame rectangle leaves the canvas")
+        }
+        if data[body_at + 24] > 2 || data[body_at + 25] > 1 {
+            return .Err("APNG dispose/blend operation is invalid")
+        }
+        st.fctl_count = st.fctl_count + 1
+    } else if name == "fdAT" {
+        if !st.seen_actl {
+            return .Err("APNG fdAT chunk without a preceding acTL")
+        }
+        if length < 4 { return .Err("truncated APNG fdAT chunk") }
+        let seq = rd_u32be(data, body_at)
+        if seq != st.next_seq {
+            return .Err("APNG sequence number ${seq} is not the expected ${st.next_seq}")
+        }
+        st.next_seq = st.next_seq + 1
+    }
+    .Ok(true)
+}
+
 pub fn decode_png(data: Vec<u8>) -> Result<Image, str> {
     if !is_png(data) {
         return .Err("not a PNG image: bad signature")
@@ -495,15 +1248,31 @@ pub fn decode_png(data: Vec<u8>) -> Result<Image, str> {
     let color_type: u64 = 0
     let interlace: u64 = 0
     let seen_ihdr = false
+    let seen_plte = false
+    let seen_trns = false
+    let seen_idat = false
+    let idat_ended = false
+    let seen_gama = false
+    let seen_phys = false
+    let seen_srgb = false
     let seen_iend = false
+    let end_at: u64 = 0
     let palette = Vec.new<u8>()
     let trns = Vec.new<u8>()
     let idat = Vec.new<u8>()
+    let ancillary = PngAncillary {}
     let pos: u64 = 8
+    let chunk_index: u64 = 0
     loop {
         if pos + 8 > data.len() { break }
         let length = rd_u32be(data, pos)
         let name = bytes_to_str(data, pos + 4, pos + 8)
+        if !png_chunk_name_ok(data, pos + 4) {
+            return .Err("PNG chunk name is not four ASCII letters")
+        }
+        if data[pos + 6] >= 97 && data[pos + 6] <= 122 {
+            return .Err("PNG chunk ${name} violates the reserved naming bit")
+        }
         if length > 2147483647 || pos + 12 + length > data.len() {
             return .Err("truncated PNG chunk ${name}")
         }
@@ -512,7 +1281,22 @@ pub fn decode_png(data: Vec<u8>) -> Result<Image, str> {
         if crc32_range(data, pos + 4, body_at + length) != stored_crc {
             return .Err("PNG chunk ${name} fails its CRC check")
         }
+        let anc_r = png_ancillary_check(mut ancillary, data, pos, length)
+        if anc_r is .Err(msg) { return .Err(msg.clone()) }
+        if name == "acTL" || name == "fcTL" || name == "fdAT" {
+            return .Err("animated PNG (APNG) decoding is not supported; png_metadata() reports its frame count")
+        }
+        // Structure is strict where parsers could disagree: IHDR
+        // first and unique, PLTE/tRNS unique and before IDAT, IDAT
+        // chunks consecutive, no unknown critical chunks. A second
+        // IHDR with different dimensions is exactly how a file
+        // shows one size to a checker and another to a decoder.
+        if chunk_index == 0 && name != "IHDR" {
+            return .Err("first PNG chunk is ${name}, not IHDR")
+        }
+        if seen_idat && name != "IDAT" { idat_ended = true }
         if name == "IHDR" {
+            if seen_ihdr { return .Err("duplicate PNG IHDR chunk") }
             if length != 13 { return .Err("PNG IHDR length ${length} is not 13") }
             width = rd_u32be(data, body_at)
             height = rd_u32be(data, body_at + 4)
@@ -526,6 +1310,13 @@ pub fn decode_png(data: Vec<u8>) -> Result<Image, str> {
             }
             seen_ihdr = true
         } else if name == "PLTE" {
+            if seen_plte { return .Err("duplicate PNG PLTE chunk") }
+            if seen_idat { return .Err("PNG PLTE chunk after IDAT") }
+            if seen_trns { return .Err("PNG PLTE chunk after tRNS") }
+            if length == 0 || length % 3 != 0 || length > 768 {
+                return .Err("PNG PLTE length ${length} is not 1..256 RGB entries")
+            }
+            seen_plte = true
             let i: u64 = 0
             loop {
                 if i >= length { break }
@@ -533,6 +1324,15 @@ pub fn decode_png(data: Vec<u8>) -> Result<Image, str> {
                 i = i + 1
             }
         } else if name == "tRNS" {
+            if seen_trns { return .Err("duplicate PNG tRNS chunk") }
+            if seen_idat { return .Err("PNG tRNS chunk after IDAT") }
+            if color_type == 3 && !seen_plte {
+                return .Err("PNG tRNS chunk before PLTE")
+            }
+            if length > 256 {
+                return .Err("PNG tRNS length ${length} exceeds 256")
+            }
+            seen_trns = true
             let i: u64 = 0
             loop {
                 if i >= length { break }
@@ -540,23 +1340,70 @@ pub fn decode_png(data: Vec<u8>) -> Result<Image, str> {
                 i = i + 1
             }
         } else if name == "IDAT" {
+            if idat_ended {
+                return .Err("PNG IDAT chunks are not consecutive")
+            }
+            seen_idat = true
             let i: u64 = 0
             loop {
                 if i >= length { break }
                 idat.push(data[body_at + i])
                 i = i + 1
             }
+        } else if name == "tEXt" {
+            // Ancillary does not mean unexamined: a malformed text
+            // chunk is an injection into whoever reads metadata.
+            if !png_text_chunk_ok(data, body_at, length) {
+                return .Err("malformed PNG tEXt chunk")
+            }
+        } else if name == "zTXt" {
+            if !png_ztxt_chunk_ok(data, body_at, length) {
+                return .Err("malformed PNG zTXt chunk")
+            }
+        } else if name == "gAMA" {
+            if seen_gama { return .Err("duplicate PNG gAMA chunk") }
+            if length != 4 {
+                return .Err("PNG gAMA length ${length} is not 4")
+            }
+            seen_gama = true
+        } else if name == "pHYs" {
+            if seen_phys { return .Err("duplicate PNG pHYs chunk") }
+            if length != 9 || data[body_at + 8] > 1 {
+                return .Err("malformed PNG pHYs chunk")
+            }
+            seen_phys = true
+        } else if name == "sRGB" {
+            if seen_srgb { return .Err("duplicate PNG sRGB chunk") }
+            if length != 1 || data[body_at] > 3 {
+                return .Err("malformed PNG sRGB chunk")
+            }
+            seen_srgb = true
         } else if name == "IEND" {
+            if length != 0 {
+                return .Err("PNG IEND length ${length} is not 0")
+            }
             seen_iend = true
+            end_at = body_at + length + 4
             break
+        } else if data[pos + 4] >= 65 && data[pos + 4] <= 90 {
+            // Unknown critical chunk: the PNG spec says a decoder
+            // that does not understand it must not render the image.
+            return .Err("unknown critical PNG chunk ${name}")
         }
         pos = body_at + length + 4
+        chunk_index = chunk_index + 1
     }
     if !seen_ihdr {
         return .Err("PNG has no IHDR chunk")
     }
     if !seen_iend {
         return .Err("PNG has no IEND chunk")
+    }
+    if end_at != data.len() {
+        return .Err("trailing data after PNG IEND chunk")
+    }
+    if !seen_idat {
+        return .Err("PNG has no IDAT chunk")
     }
     if interlace == 1 {
         return .Err("interlaced (Adam7) PNG decoding is not supported")
@@ -577,29 +1424,56 @@ pub fn decode_png(data: Vec<u8>) -> Result<Image, str> {
     if !depth_ok {
         return .Err("unsupported PNG bit depth ${bit_depth} for colour type ${color_type} (${png_color_name(color_type)})")
     }
-    if color_type == 3 && (palette.is_empty() || palette.len() % 3 != 0) {
+    if color_type == 3 && palette.is_empty() {
         return .Err("palette PNG has no usable PLTE chunk")
+    }
+    if color_type == 3 && palette.len() / 3 > (1 << bit_depth) {
+        return .Err("PNG palette has more entries than bit depth ${bit_depth} allows")
+    }
+    if (color_type == 0 || color_type == 4) && seen_plte {
+        return .Err("PNG PLTE chunk is not allowed for colour type ${color_type}")
+    }
+    if seen_trns {
+        let trns_ok = if color_type == 0 { trns.len() == 2 }
+            else if color_type == 2 { trns.len() == 6 }
+            else if color_type == 3 { trns.len() <= palette.len() / 3 }
+            else { false }
+        if !trns_ok {
+            return .Err("PNG tRNS length ${trns.len()} is invalid for colour type ${color_type}")
+        }
+    }
+    // Cap dimensions before any allocation, then inflate with the
+    // output capped at exactly the raster this header implies: a
+    // 1x1 PNG whose IDAT expands to megabytes is a decompression
+    // bomb, not an image with spare bytes. (The stdlib default cap
+    // of 64 MiB also wrongly rejected legitimate larger rasters.)
+    let checked = checked_pixel_bytes(width, height)
+    if checked is .Err(msg) { return .Err(msg.clone()) }
+    let bits_per_pixel = channels * bit_depth
+    let row_bytes = (width * bits_per_pixel + 7) / 8
+    let filter_bpp = if bits_per_pixel >= 8 { bits_per_pixel / 8 } else { 1 }
+    let expected_raw = height * (row_bytes + 1)
+    let inflated = try std.compress.deflate.inflate_zlib(
+        idat, std.compress.deflate.Options { max_out: expected_raw })
+    let raw = match inflated {
+        .Ok(v) => v,
+        .Err(_) => return .Err("PNG IDAT zlib stream does not inflate to the expected ${expected_raw} bytes"),
+    }
+    if raw.len() != expected_raw {
+        return .Err("PNG pixel data is ${raw.len()} bytes, expected exactly ${expected_raw}")
     }
     let made = Image.new(width, height)
     if made is .Err(msg) { return .Err(msg.clone()) }
     let img = match made { .Ok(v) => v, .Err(_) => Image {} }
 
-    let inflated = try std.compress.deflate.inflate_zlib(
-        idat, std.compress.deflate.Options.default())
-    let raw = match inflated {
-        .Ok(v) => v,
-        .Err(_) => return .Err("PNG IDAT zlib stream does not inflate"),
-    }
-
-    let bits_per_pixel = channels * bit_depth
-    let row_bytes = (width * bits_per_pixel + 7) / 8
-    let filter_bpp = if bits_per_pixel >= 8 { bits_per_pixel / 8 } else { 1 }
-    if raw.len() < height * (row_bytes + 1) {
-        return .Err("PNG pixel data is truncated: need ${height * (row_bytes + 1)} bytes, have ${raw.len()}")
-    }
-
-    // Unfilter in place into a clean raster.
-    let raster = Vec.filled<u8>(height * row_bytes, 0)
+    // Unfilter in place inside the inflated buffer, compacting
+    // each row over its filter byte: row y lands at y * row_bytes,
+    // always behind its source at y * (row_bytes + 1) + 1, and the
+    // left/up neighbours it reads are already unfiltered there.
+    // That removes a whole second raster allocation (height *
+    // row_bytes) from the decode peak; what remains is the IDAT
+    // copy, this buffer, and the RGBA output.
+    // (No alias: Vec assignment clones, so write into raw itself.)
     let y: u64 = 0
     loop {
         if y >= height { break }
@@ -612,18 +1486,18 @@ pub fn decode_png(data: Vec<u8>) -> Result<Image, str> {
             if i >= row_bytes { break }
             let value = raw[y * (row_bytes + 1) + 1 + i].to_u64()
             let left = if i >= filter_bpp {
-                raster[y * row_bytes + i - filter_bpp].to_u64()
+                raw[y * row_bytes + i - filter_bpp].to_u64()
             } else { 0 }
-            let up = if y > 0 { raster[(y - 1) * row_bytes + i].to_u64() } else { 0 }
+            let up = if y > 0 { raw[(y - 1) * row_bytes + i].to_u64() } else { 0 }
             let up_left = if y > 0 && i >= filter_bpp {
-                raster[(y - 1) * row_bytes + i - filter_bpp].to_u64()
+                raw[(y - 1) * row_bytes + i - filter_bpp].to_u64()
             } else { 0 }
             let predictor = if filter == 0 { 0 }
                 else if filter == 1 { left }
                 else if filter == 2 { up }
                 else if filter == 3 { (left + up) / 2 }
                 else { paeth(left, up, up_left) }
-            raster[y * row_bytes + i] = ((value + predictor) & 255).to_u8()
+            raw[y * row_bytes + i] = ((value + predictor) & 255).to_u8()
             i = i + 1
         }
         y = y + 1
@@ -637,7 +1511,7 @@ pub fn decode_png(data: Vec<u8>) -> Result<Image, str> {
         let px: u64 = 0
         loop {
             if px >= width { break }
-            let s0 = png_sample(raster, row_bytes, py, px, 0, channels, bit_depth)
+            let s0 = png_sample(raw, row_bytes, py, px, 0, channels, bit_depth)
             let pixel = if color_type == 0 {
                 let grey = scale_sample(s0, max_sample)
                 let alpha = if trns.len() >= 2 && s0 == rd_u16be(trns, 0) { 0 } else { 255 }
@@ -654,8 +1528,8 @@ pub fn decode_png(data: Vec<u8>) -> Result<Image, str> {
                     a: alpha,
                 }
             } else if color_type == 2 {
-                let s1 = png_sample(raster, row_bytes, py, px, 1, channels, bit_depth)
-                let s2 = png_sample(raster, row_bytes, py, px, 2, channels, bit_depth)
+                let s1 = png_sample(raw, row_bytes, py, px, 1, channels, bit_depth)
+                let s2 = png_sample(raw, row_bytes, py, px, 2, channels, bit_depth)
                 let transparent = trns.len() >= 6
                     && s0 == rd_u16be(trns, 0)
                     && s1 == rd_u16be(trns, 2)
@@ -667,13 +1541,13 @@ pub fn decode_png(data: Vec<u8>) -> Result<Image, str> {
                     a: if transparent { 0 } else { 255 },
                 }
             } else if color_type == 4 {
-                let s1 = png_sample(raster, row_bytes, py, px, 1, channels, bit_depth)
+                let s1 = png_sample(raw, row_bytes, py, px, 1, channels, bit_depth)
                 let grey = scale_sample(s0, max_sample)
                 Pixel { r: grey, g: grey, b: grey, a: scale_sample(s1, max_sample) }
             } else {
-                let s1 = png_sample(raster, row_bytes, py, px, 1, channels, bit_depth)
-                let s2 = png_sample(raster, row_bytes, py, px, 2, channels, bit_depth)
-                let s3 = png_sample(raster, row_bytes, py, px, 3, channels, bit_depth)
+                let s1 = png_sample(raw, row_bytes, py, px, 1, channels, bit_depth)
+                let s2 = png_sample(raw, row_bytes, py, px, 2, channels, bit_depth)
+                let s3 = png_sample(raw, row_bytes, py, px, 3, channels, bit_depth)
                 Pixel {
                     r: scale_sample(s0, max_sample),
                     g: scale_sample(s1, max_sample),
@@ -732,8 +1606,36 @@ pub fn encode_png_rgb(img: Image) -> Result<Vec<u8>, str> {
 
 // RGBA PNG with one tEXt chunk (keyword, text) before IDAT.
 pub fn encode_png_with_text(img: Image, keyword: str, text: str) -> Result<Vec<u8>, str> {
-    if keyword.is_empty() || keyword.len() > 79 || keyword.contains("\u{0}") {
-        return .Err("PNG tEXt keyword must be 1..79 characters without NUL")
+    // tEXt keywords are printable Latin-1 with no leading, trailing
+    // or consecutive spaces; anything else (newlines, controls) is
+    // metadata injection into whatever later prints the pair.
+    if keyword.is_empty() || keyword.len() > 79 {
+        return .Err("PNG tEXt keyword must be 1..79 characters")
+    }
+    let i: u64 = 0
+    loop {
+        if i >= keyword.len() { break }
+        let b = keyword.byte(i)
+        if b < 32 || b > 126 {
+            return .Err("PNG tEXt keyword must be printable ASCII")
+        }
+        if b == 32 && (i == 0 || i + 1 >= keyword.len()
+            || keyword.byte(i + 1) == 32) {
+            return .Err("PNG tEXt keyword must not have leading, trailing or consecutive spaces")
+        }
+        i = i + 1
+    }
+    if text.len() > 1048576 {
+        return .Err("PNG tEXt text exceeds 1048576 bytes")
+    }
+    let j: u64 = 0
+    loop {
+        if j >= text.len() { break }
+        let b = text.byte(j)
+        if (b < 32 && b != 10) || b == 127 {
+            return .Err("PNG tEXt text must not contain NUL or control characters")
+        }
+        j = j + 1
     }
     encode_png_inner(img, true, keyword, text)
 }
@@ -839,6 +1741,13 @@ pub struct Metadata {
     color: str = "",
     interlaced: bool = false,
     progressive: bool = false,
+    // APNG (acTL present) or multi-frame GIF animation.
+    animated: bool = false,
+    // APNG acTL frame count or GIF image count; 0 when not animated.
+    frames: u64 = 0,
+    // JPEG arithmetic coding (SOF9/10/11/13/14/15), as opposed to
+    // Huffman coding most decoders implement.
+    arithmetic: bool = false,
     // EXIF orientation 1..8 for JPEG, 0 when absent.
     orientation: u64 = 0,
     density_x: u64 = 0,
@@ -888,49 +1797,188 @@ pub fn png_metadata(data: Vec<u8>) -> Result<Metadata, str> {
     }
     let meta = Metadata { format: "png" }
     let pos: u64 = 8
+    let chunk_index: u64 = 0
+    let seen_ihdr = false
+    let seen_phys = false
+    let seen_gama = false
+    let seen_srgb = false
+    let seen_plte = false
+    let seen_trns = false
+    let seen_idat = false
+    let idat_ended = false
+    let seen_iend = false
+    let color_type_seen: u64 = 0
+    let text_bytes: u64 = 0
+    let ancillary = PngAncillary {}
     loop {
-        if pos + 8 > data.len() { break }
+        if pos + 8 > data.len() {
+            if pos < data.len() {
+                return .Err("truncated PNG chunk header")
+            }
+            break
+        }
         let length = rd_u32be(data, pos)
         let name = bytes_to_str(data, pos + 4, pos + 8)
+        if !png_chunk_name_ok(data, pos + 4) {
+            return .Err("PNG chunk name is not four ASCII letters")
+        }
+        if data[pos + 6] >= 97 && data[pos + 6] <= 122 {
+            return .Err("PNG chunk ${name} violates the reserved naming bit")
+        }
         if length > 2147483647 || pos + 12 + length > data.len() {
             return .Err("truncated PNG chunk ${name}")
         }
         let body_at = pos + 8
+        // Metadata must describe the same file the decoder would
+        // accept: CRCs are verified, IHDR is first and unique, and
+        // the fields it reports are validated, so a corrupt or
+        // duplicated header cannot make a checker see one image
+        // and a decoder another.
+        let stored_crc = rd_u32be(data, body_at + length)
+        if crc32_range(data, pos + 4, body_at + length) != stored_crc {
+            return .Err("PNG chunk ${name} fails its CRC check")
+        }
+        let anc_r = png_ancillary_check(mut ancillary, data, pos, length)
+        if anc_r is .Err(msg) { return .Err(msg.clone()) }
+        if meta.parts.len() >= 65536 {
+            return .Err("PNG has implausibly many chunks")
+        }
         meta.parts.push(name.clone())
-        if name == "IHDR" && length == 13 {
+        if chunk_index == 0 && name != "IHDR" {
+            return .Err("first PNG chunk is ${name}, not IHDR")
+        }
+        if seen_idat && name != "IDAT" { idat_ended = true }
+        if name == "IHDR" {
+            if seen_ihdr { return .Err("duplicate PNG IHDR chunk") }
+            if length != 13 {
+                return .Err("PNG IHDR length ${length} is not 13")
+            }
+            seen_ihdr = true
             meta.width = rd_u32be(data, body_at)
             meta.height = rd_u32be(data, body_at + 4)
             meta.bit_depth = data[body_at + 8].to_u64()
             let color_type = data[body_at + 9].to_u64()
+            color_type_seen = color_type
             meta.channels = png_channels(color_type)
             meta.color = png_color_name(color_type)
-            meta.interlaced = data[body_at + 12] == 1
-        } else if name == "pHYs" && length == 9 {
+            let interlace = data[body_at + 12].to_u64()
+            if meta.channels == 0 {
+                return .Err("unknown PNG colour type ${color_type}")
+            }
+            let depth_ok = if color_type == 0 || color_type == 3 {
+                meta.bit_depth == 1 || meta.bit_depth == 2
+                    || meta.bit_depth == 4 || meta.bit_depth == 8
+                    || (color_type == 0 && meta.bit_depth == 16)
+            } else {
+                meta.bit_depth == 8 || meta.bit_depth == 16
+            }
+            if !depth_ok {
+                return .Err("unsupported PNG bit depth ${meta.bit_depth} for colour type ${color_type}")
+            }
+            if data[body_at + 10] != 0 || data[body_at + 11] != 0 {
+                return .Err("unsupported PNG compression/filter method")
+            }
+            if interlace > 1 {
+                return .Err("unknown PNG interlace method ${interlace}")
+            }
+            meta.interlaced = interlace == 1
+        } else if name == "pHYs" {
+            if seen_phys { return .Err("duplicate PNG pHYs chunk") }
+            if length != 9 {
+                return .Err("PNG pHYs length ${length} is not 9")
+            }
+            seen_phys = true
             meta.density_x = rd_u32be(data, body_at)
             meta.density_y = rd_u32be(data, body_at + 4)
             meta.density_unit = if data[body_at + 8] == 1 {
                 "pixels-per-metre"
-            } else {
+            } else if data[body_at + 8] == 0 {
                 "aspect"
+            } else {
+                return .Err("unknown PNG pHYs unit ${data[body_at + 8].to_u64()}")
             }
-        } else if name == "gAMA" && length == 4 {
+        } else if name == "gAMA" {
+            if seen_gama { return .Err("duplicate PNG gAMA chunk") }
+            if length != 4 {
+                return .Err("PNG gAMA length ${length} is not 4")
+            }
+            seen_gama = true
             meta.gamma_milli = rd_u32be(data, body_at)
         } else if name == "tEXt" {
-            let nul = find_byte(data, body_at, body_at + length, 0)
-            if nul < body_at + length {
-                meta.text.push((
-                    bytes_to_str(data, body_at, nul),
-                    bytes_to_str(data, nul + 1, body_at + length),
-                ))
+            if !png_text_chunk_ok(data, body_at, length) {
+                return .Err("malformed PNG tEXt chunk")
             }
+            let nul = find_byte(data, body_at, body_at + length, 0)
+            text_bytes = text_bytes + length
+            if text_bytes > 1048576 {
+                return .Err("PNG text metadata exceeds 1048576 bytes")
+            }
+            // bytes_to_str keeps printable ASCII only, so embedded
+            // newlines or controls cannot inject into logs/headers
+            // through a metadata value.
+            meta.text.push((
+                bytes_to_str(data, body_at, nul),
+                bytes_to_str(data, nul + 1, body_at + length),
+            ))
+        } else if name == "zTXt" {
+            if !png_ztxt_chunk_ok(data, body_at, length) {
+                return .Err("malformed PNG zTXt chunk")
+            }
+        } else if name == "sRGB" {
+            if seen_srgb { return .Err("duplicate PNG sRGB chunk") }
+            if length != 1 || data[body_at] > 3 {
+                return .Err("malformed PNG sRGB chunk")
+            }
+            seen_srgb = true
+        } else if name == "PLTE" {
+            if seen_plte { return .Err("duplicate PNG PLTE chunk") }
+            if seen_idat { return .Err("PNG PLTE chunk after IDAT") }
+            if seen_trns { return .Err("PNG PLTE chunk after tRNS") }
+            if length == 0 || length % 3 != 0 || length > 768 {
+                return .Err("PNG PLTE length ${length} is not 1..256 RGB entries")
+            }
+            seen_plte = true
+        } else if name == "tRNS" {
+            if seen_trns { return .Err("duplicate PNG tRNS chunk") }
+            if seen_idat { return .Err("PNG tRNS chunk after IDAT") }
+            if color_type_seen == 3 && !seen_plte {
+                return .Err("PNG tRNS chunk before PLTE")
+            }
+            if length > 256 {
+                return .Err("PNG tRNS length ${length} exceeds 256")
+            }
+            seen_trns = true
+        } else if name == "IDAT" {
+            if idat_ended {
+                return .Err("PNG IDAT chunks are not consecutive")
+            }
+            seen_idat = true
         } else if name == "IEND" {
+            if length != 0 {
+                return .Err("PNG IEND length ${length} is not 0")
+            }
+            if body_at + length + 4 != data.len() {
+                return .Err("trailing data after PNG IEND chunk")
+            }
+            seen_iend = true
             break
+        } else if data[pos + 4] >= 65 && data[pos + 4] <= 90 {
+            return .Err("unknown critical PNG chunk ${name}")
         }
         pos = body_at + length + 4
+        chunk_index = chunk_index + 1
     }
     if meta.width == 0 || meta.height == 0 {
         return .Err("PNG has no usable IHDR chunk")
     }
+    if !seen_idat {
+        return .Err("PNG has no IDAT chunk")
+    }
+    if !seen_iend {
+        return .Err("PNG has no IEND chunk")
+    }
+    meta.animated = ancillary.seen_actl
+    meta.frames = ancillary.actl_frames
     .Ok(meta)
 }
 
@@ -954,6 +2002,14 @@ pub fn jpeg_metadata(data: Vec<u8>) -> Result<Metadata, str> {
     }
     let meta = Metadata { format: "jpeg" }
     meta.parts.push("SOI")
+    let seen_sof = false
+    let seen_jfif = false
+    let seen_exif = false
+    let seen_dac = false
+    let seen_dht = false
+    let seen_dri = false
+    let ended = false
+    let comment_bytes: u64 = 0
     let pos: u64 = 2
     loop {
         // Markers start with 0xFF; padding 0xFF bytes may repeat.
@@ -974,16 +2030,27 @@ pub fn jpeg_metadata(data: Vec<u8>) -> Result<Metadata, str> {
         let marker = data[pos + 1].to_u64()
         pos = pos + 2
         if marker == 0 {
-            continue
+            // FF00 is a stuffed entropy byte; in the header it is
+            // how scan data smuggles itself past a header reader.
+            return .Err("JPEG stuffed byte FF00 in the header")
         }
         if marker == 217 {
+            if pos != data.len() {
+                return .Err("trailing data after JPEG end-of-image marker")
+            }
             meta.parts.push("EOI")
+            ended = true
             break
         }
-        // Standalone markers carry no length: TEM and RST0..RST7.
+        if marker == 216 {
+            return .Err("duplicate JPEG start-of-image marker")
+        }
+        // Restart markers and TEM belong inside entropy-coded
+        // scan data, never in the header segments before SOS; a
+        // header walk that skips them also lets an unbounded run
+        // of them grow the marker list two bytes at a time.
         if marker == 1 || (marker >= 208 && marker <= 215) {
-            meta.parts.push(jpeg_marker_name(marker))
-            continue
+            return .Err("JPEG ${jpeg_marker_name(marker)} marker in the header before any scan")
         }
         if pos + 2 > data.len() {
             return .Err("truncated JPEG segment")
@@ -994,45 +2061,167 @@ pub fn jpeg_metadata(data: Vec<u8>) -> Result<Metadata, str> {
         }
         let body_at = pos + 2
         let body_len = seg_len - 2
+        if meta.parts.len() >= 4096 {
+            return .Err("JPEG has implausibly many header segments")
+        }
         meta.parts.push(jpeg_marker_name(marker))
         if is_sof_marker(marker) {
+            // A second frame header would let a checker and a
+            // decoder disagree about the dimensions.
+            if seen_sof { return .Err("duplicate JPEG frame header") }
             if body_len < 6 {
                 return .Err("truncated JPEG frame header")
             }
+            seen_sof = true
             meta.bit_depth = data[body_at].to_u64()
             meta.height = rd_u16be(data, body_at + 1)
             meta.width = rd_u16be(data, body_at + 3)
             meta.channels = data[body_at + 5].to_u64()
+            if meta.channels > 4 {
+                return .Err("JPEG frame declares ${meta.channels} components, more than 4")
+            }
+            if meta.channels == 0 || body_len != 6 + 3 * meta.channels {
+                return .Err("JPEG frame header length does not match its component count")
+            }
+            // Per-component fields a decoder keys on: the ID a
+            // scan references (duplicates make that reference
+            // ambiguous -- two components answer to one scan
+            // entry), horizontal/vertical sampling factors
+            // (each 1..4; a zero or 5+ nibble is not a sampling
+            // any decoder can lay out), and the quantisation
+            // table selector (0..3). A header reader blessing
+            // these while a decoder rejects or reinterprets
+            // them is the differential this package exists to
+            // close. The sampling-factor sum is deliberately
+            // not capped: that limit binds interleaved scans,
+            // and this reader stops before the first scan.
+            let ci: u64 = 0
+            loop {
+                if ci >= meta.channels { break }
+                let comp_at = body_at + 6 + 3 * ci
+                let sampling = data[comp_at + 1].to_u64()
+                if (sampling >> 4) < 1 || (sampling >> 4) > 4
+                    || (sampling & 15) < 1 || (sampling & 15) > 4 {
+                    return .Err("JPEG component sampling factor ${sampling} is outside 1..4 per axis")
+                }
+                if data[comp_at + 2].to_u64() > 3 {
+                    return .Err("JPEG component quantisation table ${data[comp_at + 2].to_u64()} is outside 0..3")
+                }
+                let cj: u64 = 0
+                loop {
+                    if cj >= ci { break }
+                    if data[body_at + 6 + 3 * cj] == data[comp_at] {
+                        return .Err("duplicate JPEG component ID ${data[comp_at].to_u64()} in frame header")
+                    }
+                    cj = cj + 1
+                }
+                ci = ci + 1
+            }
+            if meta.bit_depth < 2 || meta.bit_depth > 16 {
+                return .Err("JPEG sample precision ${meta.bit_depth} is not usable")
+            }
             meta.progressive = marker == 194 || marker == 198
                 || marker == 202 || marker == 206
+            // Arithmetic-coded frames (SOF9/10/11 and the
+            // differential SOF13/14/15) are not Huffman frames:
+            // most decoders cannot read them, so the distinction
+            // is reported, not buried in the marker list.
+            meta.arithmetic = marker == 201 || marker == 202
+                || marker == 203 || marker == 205
+                || marker == 206 || marker == 207
             meta.color = if meta.channels == 1 { "greyscale" }
                 else if meta.channels == 3 { "ycbcr" }
                 else if meta.channels == 4 { "cmyk" }
                 else { "${meta.channels}-component" }
-        } else if marker == 224 && body_len >= 12
-            && bytes_to_str(data, body_at, body_at + 4) == "JFIF" {
+        } else if marker == 224 && body_len >= 5
+            && bytes_to_str(data, body_at, body_at + 4) == "JFIF"
+            && data[body_at + 4] == 0 {
+            if seen_jfif { return .Err("duplicate JPEG JFIF segment") }
+            seen_jfif = true
+            // The fixed JFIF header is 14 bytes: identifier,
+            // version, density unit and values, then the
+            // thumbnail dimensions, followed by exactly
+            // 3 * Xthumb * Ythumb thumbnail bytes. A segment
+            // shorter than the header, claiming a thumbnail it
+            // does not carry, or carrying bytes past the
+            // thumbnail it claims is a truncated thumbnail or
+            // a hidden payload, depending on the reader.
+            if body_len < 14 {
+                return .Err("truncated JPEG JFIF segment")
+            }
+            let thumb_bytes = 3 * data[body_at + 12].to_u64()
+                * data[body_at + 13].to_u64()
+            if body_len != 14 + thumb_bytes {
+                return .Err("JPEG JFIF thumbnail is ${data[body_at + 12].to_u64()}x${data[body_at + 13].to_u64()} but the segment carries ${body_len - 14} thumbnail bytes")
+            }
             let unit = data[body_at + 7].to_u64()
+            if unit > 2 {
+                return .Err("unknown JPEG JFIF density unit ${unit}")
+            }
             meta.density_x = rd_u16be(data, body_at + 8)
             meta.density_y = rd_u16be(data, body_at + 10)
+            if meta.density_x == 0 || meta.density_y == 0 {
+                return .Err("JPEG JFIF density is zero on an axis")
+            }
             meta.density_unit = if unit == 1 { "dpi" }
                 else if unit == 2 { "dpcm" }
                 else { "aspect" }
         } else if marker == 225 && body_len >= 6
-            && bytes_to_str(data, body_at, body_at + 4) == "Exif" {
-            meta.orientation = exif_orientation(data, body_at + 6, body_at + body_len)
+            && bytes_to_str(data, body_at, body_at + 4) == "Exif"
+            && data[body_at + 4] == 0 && data[body_at + 5] == 0 {
+            if seen_exif { return .Err("duplicate JPEG EXIF segment") }
+            seen_exif = true
+            let orient_r = exif_orientation(data, body_at + 6, body_at + body_len)
+            if orient_r is .Err(msg) { return .Err(msg.clone()) }
+            meta.orientation = match orient_r { .Ok(v) => v, .Err(_) => 0 }
         } else if marker == 254 {
+            comment_bytes = comment_bytes + body_len
+            if comment_bytes > 1048576 {
+                return .Err("JPEG comment metadata exceeds 1048576 bytes")
+            }
             meta.text.push((
                 "Comment",
                 bytes_to_str(data, body_at, body_at + body_len),
             ))
+        } else if marker == 204 {
+            // DAC: arithmetic-coding conditioning, in
+            // (class/id, conditioning value) byte pairs.
+            if body_len == 0 || body_len % 2 != 0 {
+                return .Err("JPEG DAC segment is not whole conditioning pairs")
+            }
+            seen_dac = true
+        } else if marker == 196 {
+            seen_dht = true
+        } else if marker == 221 {
+            // DRI: one restart-interval definition, a single
+            // 16-bit interval. A second one silently redefines
+            // the interval a decoder resynchronises on.
+            if seen_dri { return .Err("duplicate JPEG DRI segment") }
+            if body_len != 2 {
+                return .Err("JPEG DRI segment is not one 16-bit interval")
+            }
+            seen_dri = true
         } else if marker == 218 {
             // Start of scan: entropy data follows, header reading ends.
+            ended = true
             break
         }
         pos = pos + seg_len
     }
+    if !ended {
+        return .Err("truncated JPEG: no scan or end-of-image marker")
+    }
     if meta.width == 0 || meta.height == 0 {
         return .Err("JPEG has no frame header before its scan data")
+    }
+    // Entropy tables must match the frame coding: a DAC segment
+    // on a Huffman frame (or Huffman tables on an arithmetic
+    // frame) is a file two parsers read as different codings.
+    if seen_dac && !meta.arithmetic {
+        return .Err("JPEG DAC segment on a Huffman-coded frame")
+    }
+    if seen_dht && meta.arithmetic {
+        return .Err("JPEG Huffman tables on an arithmetic-coded frame")
     }
     .Ok(meta)
 }
@@ -1049,6 +2238,7 @@ fn jpeg_marker_name(marker: u64) -> str {
     else if marker == 218 { "SOS" }
     else if marker == 219 { "DQT" }
     else if marker == 196 { "DHT" }
+    else if marker == 204 { "DAC" }
     else if marker == 221 { "DRI" }
     else if marker == 254 { "COM" }
     else if marker >= 224 && marker <= 239 { "APP${marker - 224}" }
@@ -1059,17 +2249,27 @@ fn jpeg_marker_name(marker: u64) -> str {
 
 // EXIF orientation (tag 0x0112) from IFD0 of the TIFF block that
 // follows the "Exif\0\0" prefix. Returns 0 when absent or unreadable.
-fn exif_orientation(data: Vec<u8>, tiff_at: u64, limit: u64) -> u64 {
-    if tiff_at + 8 > limit || limit > data.len() { return 0 }
+// A second orientation entry is an error, not a tie to break:
+// readers disagree on first-wins versus last-wins (Pillow's
+// getexif keeps the last), so the same file would display
+// rotated one way here and another way there. The whole IFD is
+// scanned even after a forged first entry, for the same reason.
+fn exif_orientation(data: Vec<u8>, tiff_at: u64,
+                    limit: u64) -> Result<u64, str> {
+    if tiff_at + 8 > limit || limit > data.len() { return .Ok(0) }
     let little = data[tiff_at] == 73 && data[tiff_at + 1] == 73
     let big = data[tiff_at] == 77 && data[tiff_at + 1] == 77
-    if !little && !big { return 0 }
+    if !little && !big { return .Ok(0) }
     let magic = if little { rd_u16le(data, tiff_at + 2) } else { rd_u16be(data, tiff_at + 2) }
-    if magic != 42 { return 0 }
+    if magic != 42 { return .Ok(0) }
     let ifd_offset = if little { rd_u32le(data, tiff_at + 4) } else { rd_u32be(data, tiff_at + 4) }
+    // IFD0 must not overlap the TIFF header itself.
+    if ifd_offset < 8 { return .Ok(0) }
     let ifd_at = tiff_at + ifd_offset
-    if ifd_at + 2 > limit { return 0 }
+    if ifd_at + 2 > limit { return .Ok(0) }
     let entries = if little { rd_u16le(data, ifd_at) } else { rd_u16be(data, ifd_at) }
+    let seen_orientation = false
+    let orientation: u64 = 0
     let i: u64 = 0
     loop {
         if i >= entries { break }
@@ -1077,44 +2277,123 @@ fn exif_orientation(data: Vec<u8>, tiff_at: u64, limit: u64) -> u64 {
         if entry_at + 12 > limit { break }
         let tag = if little { rd_u16le(data, entry_at) } else { rd_u16be(data, entry_at) }
         if tag == 274 {
-            // SHORT value lives in the first two bytes of the
-            // four-byte value field, in file byte order.
-            let value = if little {
-                rd_u16le(data, entry_at + 8)
-            } else {
-                rd_u16be(data, entry_at + 8)
+            if seen_orientation {
+                return .Err("duplicate JPEG EXIF orientation entry")
             }
-            if value >= 1 && value <= 8 { return value }
-            return 0
+            seen_orientation = true
+            // Only a single SHORT is an orientation; a forged entry
+            // with another type or count is not trusted.
+            let field_type = if little {
+                rd_u16le(data, entry_at + 2)
+            } else {
+                rd_u16be(data, entry_at + 2)
+            }
+            let count = if little {
+                rd_u32le(data, entry_at + 4)
+            } else {
+                rd_u32be(data, entry_at + 4)
+            }
+            if field_type == 3 && count == 1 {
+                // SHORT value lives in the first two bytes of the
+                // four-byte value field, in file byte order.
+                let value = if little {
+                    rd_u16le(data, entry_at + 8)
+                } else {
+                    rd_u16be(data, entry_at + 8)
+                }
+                if value >= 1 && value <= 8 { orientation = value }
+            }
         }
         i = i + 1
     }
-    0
+    .Ok(orientation)
 }
 
 fn bmp_metadata(data: Vec<u8>) -> Result<Metadata, str> {
-    if data.len() < 54 {
+    if data.len() < 54 || data[0] != 66 || data[1] != 77 {
         return .Err("truncated BMP header")
+    }
+    let dib_size = rd_u32le(data, 14)
+    if (dib_size != 40 && dib_size != 52 && dib_size != 56
+        && dib_size != 108 && dib_size != 124)
+        || 14 + dib_size > data.len() {
+        return .Err("unsupported or truncated BMP DIB header")
+    }
+    if rd_u32le(data, 6) != 0 {
+        return .Err("BMP reserved header field is not zero")
+    }
+    let file_size = rd_u32le(data, 2)
+    if file_size != 0 && file_size != data.len() {
+        return .Err("BMP file size field ${file_size} disagrees with ${data.len()} bytes present")
     }
     let width = rd_i32le(data, 18)
     let height = rd_i32le(data, 22)
+    let planes = rd_u16le(data, 26)
     let bpp = rd_u16le(data, 28)
+    let compression = rd_u32le(data, 30)
     if width <= 0 || height == 0 {
         return .Err("BMP dimensions are not usable")
+    }
+    // Same depth/compression pairing as the decoder, RLE included.
+    let pairing_ok = (compression == 0
+            && (bpp == 4 || bpp == 8 || bpp == 24 || bpp == 32))
+        || (compression == 1 && bpp == 8)
+        || (compression == 2 && bpp == 4)
+    if planes != 1 || !pairing_ok
+        || (compression != 0 && height < 0) {
+        return .Err("unsupported BMP header: ${bpp}bpp, planes ${planes}, compression ${compression}")
+    }
+    if bpp <= 8 && rd_u32le(data, 46) > (1 << bpp) {
+        return .Err("BMP palette declares more entries than ${bpp}bpp allows")
+    }
+    // Palette parity with the decoder: a direct-colour image may
+    // not declare a palette, and a palette image's entries must
+    // be present, end where the pixel data starts, and carry a
+    // zero reserved byte each -- metadata must not bless a file
+    // the decoder rejects for its palette.
+    if bpp > 8 && rd_u32le(data, 46) != 0 {
+        return .Err("BMP ${bpp}bpp image declares a palette it cannot use")
+    }
+    if bpp <= 8 {
+        let palette_at = 14 + dib_size
+        let palette_max: u64 = 1 << bpp
+        let declared = rd_u32le(data, 46)
+        let palette_count = if declared == 0 { palette_max } else { declared }
+        let data_offset = rd_u32le(data, 10)
+        if palette_at + palette_count * 4 > data.len()
+            || data_offset < palette_at + palette_count * 4
+            || data_offset > palette_at + palette_max * 4
+            || data_offset > data.len()
+            || (data_offset - palette_at) % 4 != 0 {
+            return .Err("BMP pixel data offset ${data_offset} does not follow the palette at ${palette_at}")
+        }
+        let entry_at = palette_at
+        loop {
+            if entry_at >= data_offset { break }
+            if data[entry_at + 3] != 0 {
+                return .Err("BMP palette entry reserved byte is not zero")
+            }
+            entry_at = entry_at + 4
+        }
     }
     let meta = Metadata {
         format: "bmp",
         width: width.to_u64(),
         height: if height < 0 { (-height).to_u64() } else { height.to_u64() },
         bit_depth: 8,
-        channels: if bpp == 8 { 1 } else { bpp / 8 },
-        color: "${bpp}bpp",
+        channels: if bpp <= 8 { 1 } else { bpp / 8 },
+        color: if compression == 1 { "8bpp-rle" }
+            else if compression == 2 { "4bpp-rle" }
+            else { "${bpp}bpp" },
     }
     meta.parts.push("BITMAPINFOHEADER")
     .Ok(meta)
 }
 
 fn ppm_metadata(data: Vec<u8>) -> Result<Metadata, str> {
+    if data.len() < 3 || !is_netpbm_space(data[2]) {
+        return .Err("not a Netpbm image: magic not followed by whitespace")
+    }
     let colour = data[1] == 54 || data[1] == 51
     let width_r = ppm_token(data, 2)
     if width_r is .Err(msg) { return .Err(msg.clone()) }
@@ -1128,7 +2407,7 @@ fn ppm_metadata(data: Vec<u8>) -> Result<Metadata, str> {
     let w = parse_header_u64(width_tok.0) ?? 0
     let h = parse_header_u64(height_tok.0) ?? 0
     let maxv = parse_header_u64(max_tok.0) ?? 0
-    if w == 0 || h == 0 || maxv == 0 {
+    if w == 0 || h == 0 || maxv == 0 || maxv > 65535 {
         return .Err("malformed Netpbm header")
     }
     .Ok(Metadata {
@@ -1141,6 +2420,15 @@ fn ppm_metadata(data: Vec<u8>) -> Result<Metadata, str> {
     })
 }
 
+// GIF metadata walks the whole block structure and counts each
+// frame's LZW output pixels without materialising them (only the
+// 4096-entry dictionary lengths are kept). A header alone is not
+// a GIF: the trailer must be present and last, at least one image
+// must exist, frames must fit the logical screen, colour tables
+// and sub-blocks must be whole, and every frame's LZW stream must
+// expand to exactly its declared pixel count -- a small stream
+// claiming a huge expansion, or one that overruns its frame, is
+// rejected here instead of in a downstream decoder.
 fn gif_metadata(data: Vec<u8>) -> Result<Metadata, str> {
     if data.len() < 13 {
         return .Err("truncated GIF header")
@@ -1149,14 +2437,279 @@ fn gif_metadata(data: Vec<u8>) -> Result<Metadata, str> {
     if version != "GIF87a" && version != "GIF89a" {
         return .Err("unsupported GIF version ${version}")
     }
+    let canvas_w = rd_u16le(data, 6)
+    let canvas_h = rd_u16le(data, 8)
+    if canvas_w == 0 || canvas_h == 0 {
+        return .Err("GIF dimensions are not usable")
+    }
+    let packed = data[10].to_u64()
+    let pos: u64 = 13
+    let gct_entries: u64 = 0
+    if packed & 128 != 0 {
+        gct_entries = 1 << ((packed & 7) + 1)
+        let gct_bytes = 3 * gct_entries
+        if pos + gct_bytes > data.len() {
+            return .Err("truncated GIF global colour table")
+        }
+        pos = pos + gct_bytes
+    }
+    let frames: u64 = 0
+    // A graphic control extension applies to the next image only.
+    // (Colour indices past a truncated colour table are not
+    // rejected: real encoders emit them, including this package's
+    // reference multi-frame GIF, and readers map them to black
+    // consistently enough; reserved disposal methods are the
+    // structural hazard.)
+    let pending_gce = false
+    loop {
+        if pos >= data.len() {
+            return .Err("GIF has no trailer")
+        }
+        let introducer = data[pos].to_u64()
+        if introducer == 59 {
+            // Trailer: must be the last byte, after a real image,
+            // with no graphic control extension left dangling.
+            if pending_gce {
+                return .Err("GIF graphic control extension has no following image")
+            }
+            if frames == 0 {
+                return .Err("GIF contains no image")
+            }
+            if pos + 1 != data.len() {
+                return .Err("trailing data after GIF trailer")
+            }
+            break
+        } else if introducer == 33 {
+            // Extension: label byte, then data sub-blocks. The
+            // fixed-size first blocks of the known extensions are
+            // checked; unknown labels are skipped generically.
+            if pos + 1 >= data.len() {
+                return .Err("truncated GIF extension")
+            }
+            let label = data[pos + 1].to_u64()
+            if label == 249 {
+                // Graphic control: one per image, disposal 0..3
+                // (4..7 are reserved), no reserved packed bits.
+                if pending_gce {
+                    return .Err("GIF has two graphic control extensions before one image")
+                }
+                if pos + 8 > data.len() || data[pos + 2] != 4 || data[pos + 7] != 0 {
+                    return .Err("truncated GIF graphic control extension")
+                }
+                let gce_packed = data[pos + 3].to_u64()
+                if gce_packed & 224 != 0 {
+                    return .Err("GIF graphic control extension sets reserved bits")
+                }
+                let disposal = (gce_packed >> 2) & 7
+                if disposal > 3 {
+                    return .Err("GIF disposal method ${disposal} is reserved")
+                }
+                pending_gce = true
+            }
+            let first_want: u64 = if label == 249 { 4 }
+                else if label == 255 { 11 }
+                else if label == 1 { 12 }
+                else { 0 }
+            let walked = gif_skip_sub_blocks(data, pos + 2, first_want)
+            if walked is .Err(msg) { return .Err(msg.clone()) }
+            pos = match walked { .Ok(v) => v, .Err(_) => pos }
+        } else if introducer == 44 {
+            if pos + 10 > data.len() {
+                return .Err("truncated GIF image descriptor")
+            }
+            let left = rd_u16le(data, pos + 1)
+            let top = rd_u16le(data, pos + 3)
+            let frame_w = rd_u16le(data, pos + 5)
+            let frame_h = rd_u16le(data, pos + 7)
+            let frame_packed = data[pos + 9].to_u64()
+            if frame_w == 0 || frame_h == 0
+                || left + frame_w > canvas_w
+                || top + frame_h > canvas_h {
+                return .Err("GIF frame ${frame_w}x${frame_h} at (${left}, ${top}) leaves the ${canvas_w}x${canvas_h} logical screen")
+            }
+            pos = pos + 10
+            let palette_entries = gct_entries
+            if frame_packed & 128 != 0 {
+                palette_entries = 1 << ((frame_packed & 7) + 1)
+                let lct_bytes = 3 * palette_entries
+                if pos + lct_bytes > data.len() {
+                    return .Err("truncated GIF local colour table")
+                }
+                pos = pos + lct_bytes
+            }
+            if palette_entries == 0 {
+                return .Err("GIF image has no colour table")
+            }
+            pending_gce = false
+            if pos >= data.len() {
+                return .Err("truncated GIF image data")
+            }
+            let min_code = data[pos].to_u64()
+            if min_code < 2 || min_code > 8 {
+                return .Err("GIF LZW minimum code size ${min_code} is outside 2..8")
+            }
+            pos = pos + 1
+            // Gather the compressed sub-blocks (bounded by the
+            // input size) and count the expansion.
+            let stream = Vec.new<u8>()
+            loop {
+                if pos >= data.len() {
+                    return .Err("unterminated GIF image data sub-blocks")
+                }
+                let block_len = data[pos].to_u64()
+                pos = pos + 1
+                if block_len == 0 { break }
+                if pos + block_len > data.len() {
+                    return .Err("truncated GIF image data sub-block")
+                }
+                let i: u64 = 0
+                loop {
+                    if i >= block_len { break }
+                    stream.push(data[pos + i])
+                    i = i + 1
+                }
+                pos = pos + block_len
+            }
+            let counted = gif_lzw_pixel_count(stream, min_code, frame_w * frame_h)
+            if counted is .Err(msg) { return .Err(msg.clone()) }
+            frames = frames + 1
+        } else {
+            return .Err("unknown GIF block introducer ${introducer} at byte ${pos}")
+        }
+    }
     .Ok(Metadata {
         format: "gif",
-        width: rd_u16le(data, 6),
-        height: rd_u16le(data, 8),
+        width: canvas_w,
+        height: canvas_h,
         bit_depth: 8,
         channels: 1,
         color: "palette",
+        animated: frames > 1,
+        frames: frames,
     })
+}
+
+// Walk data sub-blocks from `pos`; returns the offset just past
+// the zero terminator. When first_want is non-zero the first
+// sub-block must have exactly that size.
+fn gif_skip_sub_blocks(data: Vec<u8>, from: u64,
+                       first_want: u64) -> Result<u64, str> {
+    let pos = from
+    let first = true
+    loop {
+        if pos >= data.len() {
+            return .Err("unterminated GIF extension sub-blocks")
+        }
+        let block_len = data[pos].to_u64()
+        if first && first_want != 0 && block_len != first_want {
+            return .Err("GIF extension block is ${block_len} bytes, expected ${first_want}")
+        }
+        first = false
+        pos = pos + 1
+        if block_len == 0 { break }
+        if pos + block_len > data.len() {
+            return .Err("truncated GIF extension sub-block")
+        }
+        pos = pos + block_len
+    }
+    .Ok(pos)
+}
+
+// Count the pixels a GIF LZW stream expands to, keeping only
+// dictionary entry lengths. The count must equal `expected`
+// exactly at the end-of-information code; overrunning it (the
+// LZW bomb shape), an invalid code, a missing clear code at the
+// start, or a missing EOI are errors. Work is O(compressed
+// bytes), never O(expanded pixels).
+fn gif_lzw_pixel_count(stream: Vec<u8>, min_code: u64,
+                       expected: u64) -> Result<u64, str> {
+    let clear = 1 << min_code
+    let eoi = clear + 1
+    let lengths = Vec.filled<u64>(4096, 1)
+    let next_code = eoi + 1
+    let code_size = min_code + 1
+    let prev_len: u64 = 0
+    let has_prev = false
+    let output: u64 = 0
+    let bit_pos: u64 = 0
+    let seen_clear = false
+    let seen_eoi = false
+    loop {
+        if bit_pos + code_size > stream.len() * 8 { break }
+        let byte_at = bit_pos / 8
+        let shift = bit_pos % 8
+        let chunk: u64 = 0
+        let i: u64 = 0
+        loop {
+            if i >= 3 || byte_at + i >= stream.len() { break }
+            chunk = chunk | (stream[byte_at + i].to_u64() << (8 * i))
+            i = i + 1
+        }
+        let code = (chunk >> shift) & ((1 << code_size) - 1)
+        bit_pos = bit_pos + code_size
+        if !seen_clear && code != clear {
+            return .Err("GIF LZW stream does not start with a clear code")
+        }
+        if code == clear {
+            seen_clear = true
+            next_code = eoi + 1
+            code_size = min_code + 1
+            has_prev = false
+            continue
+        }
+        if code == eoi {
+            seen_eoi = true
+            break
+        }
+        if !has_prev {
+            if code >= clear {
+                return .Err("GIF LZW code ${code} after a clear code is not a literal")
+            }
+            output = output + 1
+            prev_len = 1
+            has_prev = true
+        } else {
+            let entry_len: u64 = 0
+            if code < next_code {
+                entry_len = if code < clear { 1 } else { lengths[code] }
+            } else if code == next_code {
+                entry_len = prev_len + 1
+            } else {
+                return .Err("GIF LZW code ${code} exceeds the dictionary size ${next_code}")
+            }
+            output = output + entry_len
+            if output > expected {
+                return .Err("GIF LZW stream expands past its frame's ${expected} pixels")
+            }
+            if next_code < 4096 {
+                lengths[next_code] = prev_len + 1
+                next_code = next_code + 1
+                if next_code == (1 << code_size) && code_size < 12 {
+                    code_size = code_size + 1
+                }
+            }
+            prev_len = entry_len
+        }
+        if output > expected {
+            return .Err("GIF LZW stream expands past its frame's ${expected} pixels")
+        }
+    }
+    if !seen_eoi {
+        return .Err("GIF LZW stream has no end-of-information code")
+    }
+    if output != expected {
+        return .Err("GIF LZW stream expands to ${output} pixels, expected ${expected}")
+    }
+    // Only zero padding may follow the EOI code.
+    let tail = (bit_pos + 7) / 8
+    loop {
+        if tail >= stream.len() { break }
+        if stream[tail] != 0 {
+            return .Err("non-padding data after GIF LZW end-of-information code")
+        }
+        tail = tail + 1
+    }
+    .Ok(output)
 }
 
 // Decode by sniffing the header: PNG, BMP and PPM/PGM produce

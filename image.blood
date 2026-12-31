@@ -84,15 +84,26 @@ fn checked_pixel_bytes(width: u64, height: u64) -> Result<u64, str> {
     .Ok(width * height * 4)
 }
 
+// The struct fields are public, so a caller can hand-build an Image
+// that never went through checked_pixel_bytes. is_valid therefore
+// re-checks the dimension cap before multiplying: width * height * 4
+// on unchecked dimensions can overflow (and trap) instead of simply
+// being false.
 pub fn Image.is_valid(img: Image) -> bool {
-    img.width > 0 && img.height > 0 && img.pixels.len() == img.width * img.height * 4
+    if img.width == 0 || img.height == 0 { return false }
+    if img.width > 268435456 || img.height > 268435456 { return false }
+    if img.width > 268435456 / img.height { return false }
+    img.pixels.len() == img.width * img.height * 4
 }
 
-pub fn Image.pixel_count(img: Image) -> u64 { img.width * img.height }
+pub fn Image.pixel_count(img: Image) -> u64 {
+    if img.is_valid() { img.width * img.height } else { 0 }
+}
 
 // ---------- pixel access ----------
 
 pub fn Image.get(img: Image, x: u64, y: u64) -> Option<Pixel> {
+    if !img.is_valid() { return .None }
     if x >= img.width || y >= img.height { return .None }
     let i = (y * img.width + x) * 4
     if i + 3 >= img.pixels.len() { return .None }
@@ -106,6 +117,7 @@ pub fn Image.get(img: Image, x: u64, y: u64) -> Option<Pixel> {
 
 // Writes one pixel; returns false when (x, y) is outside the image.
 pub fn Image.set(mut img: Image, x: u64, y: u64, p: Pixel) -> bool {
+    if !img.is_valid() { return false }
     if x >= img.width || y >= img.height { return false }
     let i = (y * img.width + x) * 4
     if i + 3 >= img.pixels.len() { return false }
@@ -149,6 +161,15 @@ pub fn Image.crop(img: Image, x: u64, y: u64, width: u64, height: u64) -> Result
     .Ok(out)
 }
 
+// Resize cap decision: the output is capped by the same
+// 268435456-pixel limit as every Image (1 GiB of RGBA), with no
+// separate lower resize cap and no source:output ratio limit.
+// The destination dimensions are the caller's explicit choice,
+// not a hostile header field, so a 1x1 source may legitimately
+// upscale to the cap; a caller taking dimensions from untrusted
+// input must bound them before calling, exactly as with
+// Image.new. Bilinear cost is O(output pixels).
+//
 // Nearest-neighbour resize. Each destination pixel samples the
 // source pixel whose centre it falls in, so upscaling repeats
 // pixels in even blocks and downscaling picks a regular grid.
@@ -302,9 +323,15 @@ pub fn Image.invert(img: Image) -> Result<Image, str> {
 // Box blur with the given radius (radius 1 averages each 3x3
 // neighbourhood). Edges clamp to the border pixel, alpha blurs
 // like every other channel, and radius 0 returns a copy. Two
-// separable passes keep the cost linear in the radius.
+// separable sliding-window passes keep the cost O(width * height)
+// regardless of radius, so a huge radius on a tiny image cannot
+// amplify CPU; radii above 10^12 are rejected before the span or
+// channel sums could overflow.
 pub fn Image.box_blur(img: Image, radius: u64) -> Result<Image, str> {
     if !img.is_valid() { return .Err("cannot blur an invalid image") }
+    if radius > 1000000000000 {
+        return .Err("blur radius ${radius} exceeds the 1000000000000 limit")
+    }
     if radius == 0 {
         return .Ok(Image { width: img.width, height: img.height, pixels: img.pixels.clone() })
     }
@@ -319,44 +346,80 @@ fn blur_pass(img: Image, radius: u64, horizontal: bool) -> Result<Image, str> {
     if made is .Err(msg) { return .Err(msg.clone()) }
     let out = match made { .Ok(v) => v, .Err(_) => Image {} }
     let span = 2 * radius + 1
-    let y: u64 = 0
+    let half = span / 2
+    let limit = if horizontal { img.width } else { img.height }
+    let lines = if horizontal { img.height } else { img.width }
+    let line: u64 = 0
     loop {
-        if y >= img.height { break }
-        let x: u64 = 0
+        if line >= lines { break }
+        // Initial window for position 0 covers clamped indices
+        // -radius..radius: `radius` copies of the first pixel, the
+        // real pixels 0..min(radius, limit - 1), and any overshoot
+        // past the far edge as copies of the last pixel.
+        let first = if horizontal { px_at(img, 0, line) } else { px_at(img, line, 0) }
+        let last = if horizontal {
+            px_at(img, limit - 1, line)
+        } else {
+            px_at(img, line, limit - 1)
+        }
+        let middle_end = if radius < limit - 1 { radius } else { limit - 1 }
+        let overshoot = if radius > limit - 1 { radius - (limit - 1) } else { 0 }
+        let sr = radius * first.r + overshoot * last.r
+        let sg = radius * first.g + overshoot * last.g
+        let sb = radius * first.b + overshoot * last.b
+        let sa = radius * first.a + overshoot * last.a
+        let i: u64 = 0
         loop {
-            if x >= img.width { break }
-            let sr: u64 = 0
-            let sg: u64 = 0
-            let sb: u64 = 0
-            let sa: u64 = 0
-            let k: u64 = 0
-            loop {
-                if k >= span { break }
-                let offset = k.to_i64() - radius.to_i64()
-                let sx = if horizontal { clamp_coord(x, offset, img.width) } else { x }
-                let sy = if horizontal { y } else { clamp_coord(y, offset, img.height) }
-                let p = px_at(img, sx, sy)
-                sr = sr + p.r
-                sg = sg + p.g
-                sb = sb + p.b
-                sa = sa + p.a
-                k = k + 1
-            }
-            let half = span / 2
-            out.set(x, y, Pixel {
+            if i > middle_end { break }
+            let p = if horizontal { px_at(img, i, line) } else { px_at(img, line, i) }
+            sr = sr + p.r
+            sg = sg + p.g
+            sb = sb + p.b
+            sa = sa + p.a
+            i = i + 1
+        }
+        let pos: u64 = 0
+        loop {
+            if pos >= limit { break }
+            let averaged = Pixel {
                 r: (sr + half) / span,
                 g: (sg + half) / span,
                 b: (sb + half) / span,
                 a: (sa + half) / span,
-            })
-            x = x + 1
+            }
+            if horizontal {
+                out.set(pos, line, averaged)
+            } else {
+                out.set(line, pos, averaged)
+            }
+            if pos + 1 < limit {
+                // Slide by one: drop clamped(pos - radius), add
+                // clamped(pos + radius + 1), computed without
+                // overflowing additions.
+                let drop_at = if pos >= radius { pos - radius } else { 0 }
+                let add_at = if radius >= limit - 1 - pos {
+                    limit - 1
+                } else {
+                    pos + radius + 1
+                }
+                let dropped = if horizontal {
+                    px_at(img, drop_at, line)
+                } else {
+                    px_at(img, line, drop_at)
+                }
+                let added = if horizontal {
+                    px_at(img, add_at, line)
+                } else {
+                    px_at(img, line, add_at)
+                }
+                sr = sr - dropped.r + added.r
+                sg = sg - dropped.g + added.g
+                sb = sb - dropped.b + added.b
+                sa = sa - dropped.a + added.a
+            }
+            pos = pos + 1
         }
-        y = y + 1
+        line = line + 1
     }
     .Ok(out)
-}
-
-fn clamp_coord(at: u64, offset: i64, limit: u64) -> u64 {
-    let v = at.to_i64() + offset
-    if v < 0 { 0 } else if v >= limit.to_i64() { limit - 1 } else { v.to_u64() }
 }

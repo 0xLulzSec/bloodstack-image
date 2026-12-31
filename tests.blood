@@ -372,7 +372,7 @@ test "jpeg exif orientation" {
 }
 
 test "metadata sniffing across formats" {
-    let gif = unhex("47494638396110000800f00000000000ffffff")
+    let gif = unhex("474946383761100008008000000000000000002c00000000100008000008150001081c48b0a0c18308132a5cc8b0a1c387080302003b")
     let meta = unwrap_meta(metadata(gif))
     assert meta.format == "gif" && meta.width == 16 && meta.height == 8
     assert format_name(gif) == "gif"
@@ -399,4 +399,969 @@ test "transforms compose" {
     assert p.r == p.g && p.g == p.b
     let png = unwrap_bytes(encode_png(grey))
     assert unwrap_img(decode(png)).width == 2
+}
+
+// ---------- hostile-input regressions ----------
+
+fn hostile_png(idat_body: Vec<u8>, w: u64, h: u64) -> Vec<u8> {
+    let out = unhex("89504e470d0a1a0a")
+    let ihdr = Vec.new<u8>()
+    put_u32be(mut ihdr, w)
+    put_u32be(mut ihdr, h)
+    ihdr.push(8)
+    ihdr.push(6)
+    ihdr.push(0)
+    ihdr.push(0)
+    ihdr.push(0)
+    png_chunk(mut out, "IHDR", ihdr)
+    png_chunk(mut out, "IDAT", idat_body)
+    png_chunk(mut out, "IEND", Vec.new<u8>())
+    out
+}
+
+fn append_text(move data: Vec<u8>, text: str) -> Vec<u8> {
+    let extra = std.bytes.of_str(text)
+    let i: u64 = 0
+    loop {
+        if i >= extra.len() { break }
+        data.push(extra[i])
+        i = i + 1
+    }
+    data
+}
+
+test "hostile crafted image dimensions overflow is rejected not trapped" {
+    // Public fields let a caller bypass Image.new; is_valid must
+    // re-check the cap instead of multiplying unchecked dimensions.
+    let evil = Image { width: 4611686018427387904, height: 4, pixels: Vec.new<u8>() }
+    assert !evil.is_valid()
+    assert evil.pixel_count() == 0
+    assert evil.get(0, 0) is .None
+    assert !evil.set(0, 0, pixel(1, 2, 3))
+    assert evil.grayscale() is .Err(_)
+    assert evil.resize_bilinear(1, 1) is .Err(_)
+    assert encode_ppm(evil) is .Err(_)
+    assert encode_png(evil) is .Err(_)
+}
+
+test "hostile resize and blur caps reject overflow sizes" {
+    let img = unwrap_img(Image.solid(1, 1, pixel(9, 9, 9)))
+    assert img.resize_nearest(100000, 100000) is .Err(_)
+    assert img.resize_bilinear(268435457, 1) is .Err(_)
+    assert img.resize_nearest(4611686018427387904, 4) is .Err(_)
+    assert img.box_blur(9223372036854775808) is .Err(_)
+    assert img.box_blur(1000000000001) is .Err(_)
+    // A huge but allowed radius is sliding-window O(pixels), and a
+    // flat image stays flat.
+    let flat = unwrap_img(img.box_blur(1000000000000))
+    assert_px(flat, 0, 0, 9, 9, 9, 255)
+}
+
+test "box blur sliding window matches clamped averages" {
+    let soft = unwrap_img(gradient().box_blur(3))
+    assert_px(soft, 0, 0, 51, 71, 30, 255)
+    assert_px(soft, 1, 1, 77, 100, 30, 255)
+    let impulse = unwrap_img(Image.solid(3, 3, pixel(0, 0, 0)))
+    impulse.set(1, 1, pixel(255, 255, 255))
+    let wide = unwrap_img(impulse.box_blur(2))
+    assert px(wide, 1, 1).r == 10
+    assert px(wide, 0, 0).r == 10
+}
+
+test "hostile png decompression bomb is rejected" {
+    // 1x1 RGBA implies exactly 5 raw bytes; this IDAT inflates to
+    // 1 MiB. The inflate output is capped at the implied raster.
+    let bomb = hostile_png(
+        std.compress.deflate.deflate_zlib(Vec.filled<u8>(1048576, 0)), 1, 1)
+    assert bomb.len() < 4096
+    assert decode_png(bomb) is .Err(_)
+    assert decode(bomb) is .Err(_)
+    // Header-only claim of a huge canvas fails without IDAT.
+    let header_only = hostile_png(Vec.new<u8>(), 8192, 8192)
+    assert decode_png(header_only) is .Err(_)
+}
+
+test "hostile png structure polyglot and duplicate chunks rejected" {
+    let png = unwrap_bytes(encode_png(gradient()))
+    assert decode_png(append_text(png.clone(), "<script>alert(1)</script>")) is .Err(_)
+    assert png_metadata(append_text(png.clone(), "MZ")) is .Err(_)
+    // Duplicate IHDR: second header claims different dimensions.
+    let dup = unhex("89504e470d0a1a0a")
+    let ihdr = Vec.new<u8>()
+    put_u32be(mut ihdr, 1)
+    put_u32be(mut ihdr, 1)
+    ihdr.push(8); ihdr.push(6); ihdr.push(0); ihdr.push(0); ihdr.push(0)
+    png_chunk(mut dup, "IHDR", ihdr)
+    let ihdr2 = Vec.new<u8>()
+    put_u32be(mut ihdr2, 640)
+    put_u32be(mut ihdr2, 480)
+    ihdr2.push(8); ihdr2.push(6); ihdr2.push(0); ihdr2.push(0); ihdr2.push(0)
+    png_chunk(mut dup, "IHDR", ihdr2)
+    png_chunk(mut dup, "IDAT",
+        std.compress.deflate.deflate_zlib(unhex("00ff0000ff")))
+    png_chunk(mut dup, "IEND", Vec.new<u8>())
+    assert decode_png(dup) is .Err(_)
+    assert png_metadata(dup) is .Err(_)
+    // Unknown critical chunk must not be silently rendered past.
+    let crit = unhex("89504e470d0a1a0a")
+    let ihdr3 = Vec.new<u8>()
+    put_u32be(mut ihdr3, 1)
+    put_u32be(mut ihdr3, 1)
+    ihdr3.push(8); ihdr3.push(6); ihdr3.push(0); ihdr3.push(0); ihdr3.push(0)
+    png_chunk(mut crit, "IHDR", ihdr3)
+    png_chunk(mut crit, "ABCD", unhex("00"))
+    png_chunk(mut crit, "IDAT",
+        std.compress.deflate.deflate_zlib(unhex("00ff0000ff")))
+    png_chunk(mut crit, "IEND", Vec.new<u8>())
+    assert decode_png(crit) is .Err(_)
+}
+
+test "hostile png metadata crc corruption is rejected" {
+    let png = unwrap_bytes(encode_png(gradient()))
+    png[16] = 255
+    assert decode_png(png) is .Err(_)
+    assert png_metadata(png) is .Err(_)
+    assert metadata(png) is .Err(_)
+    assert format_name(png) == ""
+}
+
+test "hostile jpeg duplicate frame and forged exif rejected" {
+    // Two SOF0 headers with different dimensions.
+    let jpeg = unhex("ffd8ffc0000b080010000801011100ffc000110801e0028003012200021101031101ffd9")
+    assert jpeg_metadata(jpeg) is .Err(_)
+    // EXIF orientation with type BYTE and count 0 is not trusted.
+    let exif = unhex("ffd8ffe1002245786966000049492a0008000000010012010100000000000600000000000000ffc0000b080010000801011100ffd9")
+    assert unwrap_meta(jpeg_metadata(exif)).orientation == 0
+    // SOF component count disagreeing with segment length.
+    let bad_sof = unhex("ffd8ffc0000b080010000803011100ffd9")
+    assert jpeg_metadata(bad_sof) is .Err(_)
+}
+
+test "hostile metadata text cannot inject controls" {
+    // JPEG COM carrying a newline and markup is sanitised to
+    // printable ASCII in the reported value.
+    let jpeg = unhex("ffd8fffe0011")
+    let comment = std.bytes.of_str("a\nSet-Cookie: x")
+    let i: u64 = 0
+    loop {
+        if i >= comment.len() { break }
+        jpeg.push(comment[i])
+        i = i + 1
+    }
+    let sof = unhex("ffc0000b080010000801011100ffd9")
+    let j: u64 = 0
+    loop {
+        if j >= sof.len() { break }
+        jpeg.push(sof[j])
+        j = j + 1
+    }
+    let meta = unwrap_meta(jpeg_metadata(jpeg))
+    assert meta.text.len() == 1
+    assert meta.text[0].1 == "a?Set-Cookie: x"
+    // Encoding side refuses injection-shaped keywords and text.
+    assert encode_png_with_text(gradient(), "a\nSet-Cookie: x", "v") is .Err(_)
+    assert encode_png_with_text(gradient(), " Title", "v") is .Err(_)
+    assert encode_png_with_text(gradient(), "Two  Words", "v") is .Err(_)
+    assert encode_png_with_text(gradient(), "Title", "v\u{0}w") is .Err(_)
+}
+
+test "hostile ppm separator crlf sample range and trailing rejected" {
+    assert decode_ppm(std.bytes.of_str("P61 1 255 abc")) is .Err(_)
+    assert metadata(std.bytes.of_str("P61 1 255 abc")) is .Err(_)
+    // CRLF is one separator, so the raster is not shifted by the LF.
+    let crlf = std.bytes.of_str("P6\r\n1 1\r\n255\r\n")
+    crlf.push(10); crlf.push(20); crlf.push(30)
+    assert_px(unwrap_img(decode_ppm(crlf)), 0, 0, 10, 20, 30, 255)
+    // Binary sample above maxval (ASCII already rejected these).
+    let over = std.bytes.of_str("P6 1 1 15 ")
+    over.push(255); over.push(0); over.push(0)
+    assert decode_ppm(over) is .Err(_)
+    // Trailing payload behind the raster, binary and ASCII.
+    let tail = std.bytes.of_str("P6 1 1 255 ")
+    tail.push(1); tail.push(2); tail.push(3)
+    assert decode_ppm(append_text(tail, "<html>polyglot")) is .Err(_)
+    assert decode_ppm(std.bytes.of_str("P3 1 1 255 1 2 3 4")) is .Err(_)
+    // Truncated huge claims fail on the raster, before allocation.
+    assert decode_ppm(std.bytes.of_str("P6 8192 8192 255 x")) is .Err(_)
+    assert decode_ppm(std.bytes.of_str("P3 8192 8192 255 0 0 0")) is .Err(_)
+}
+
+test "hostile bmp overlap trailing and truncated huge rejected" {
+    let bmp = unwrap_bytes(encode_bmp(gradient()))
+    bmp[10] = 0; bmp[11] = 0; bmp[12] = 0; bmp[13] = 0
+    assert decode_bmp(bmp) is .Err(_)
+    let bmp2 = unwrap_bytes(encode_bmp(gradient()))
+    assert decode_bmp(append_text(bmp2, "MZ polyglot")) is .Err(_)
+    // Header claiming 8192x8192 with no pixel data.
+    let huge = unwrap_bytes(encode_bmp(gradient()))
+    huge[18] = 0; huge[19] = 32; huge[20] = 0; huge[21] = 0
+    huge[22] = 0; huge[23] = 32; huge[24] = 0; huge[25] = 0
+    assert decode_bmp(huge) is .Err(_)
+}
+
+test "hostile metadata nonsense headers rejected" {
+    assert metadata(unhex("47494638396100000000f00000")) is .Err(_)
+    let bmp = unwrap_bytes(encode_bmp(gradient()))
+    bmp[28] = 1; bmp[29] = 0
+    assert metadata(bmp) is .Err(_)
+    assert metadata(std.bytes.of_str("P6 2 2 99999 x")) is .Err(_)
+}
+
+// ---------- hostile-input regressions, round 2 ----------
+// Round 1 made structure strict; round 2 closes the ancillary and
+// header-field gaps a differential probe still found accepted:
+// malformed tEXt/zTXt and singleton ancillary chunks in the
+// decoder (metadata already rejected some), metadata describing
+// incomplete or out-of-order PNGs, and BMP hidden-gap payloads
+// with forged size/reserved/DIB fields.
+
+fn hostile_png_chunk(name: str, body: Vec<u8>) -> Vec<u8> {
+    let out = unhex("89504e470d0a1a0a")
+    let ihdr = Vec.new<u8>()
+    put_u32be(mut ihdr, 1)
+    put_u32be(mut ihdr, 1)
+    ihdr.push(8); ihdr.push(6); ihdr.push(0); ihdr.push(0); ihdr.push(0)
+    png_chunk(mut out, "IHDR", ihdr)
+    png_chunk(mut out, name, body)
+    png_chunk(mut out, "IDAT",
+        std.compress.deflate.deflate_zlib(unhex("00ff0000ff")))
+    png_chunk(mut out, "IEND", Vec.new<u8>())
+    out
+}
+
+test "hostile png ancillary text and singleton chunks rejected" {
+    // tEXt with no keyword terminator, an empty keyword, and a
+    // keyword carrying a newline injection.
+    assert decode_png(hostile_png_chunk("tEXt",
+        std.bytes.of_str("NoNul"))) is .Err(_)
+    assert png_metadata(hostile_png_chunk("tEXt",
+        unhex("0076616c7565"))) is .Err(_)
+    assert decode_png(hostile_png_chunk("tEXt",
+        unhex("4b0a496e6a6563743a20780076"))) is .Err(_)
+    // zTXt claiming a compression method that is not deflate.
+    assert decode_png(hostile_png_chunk("zTXt",
+        unhex("4b000178"))) is .Err(_)
+    // Singleton ancillary chunks with wrong lengths/values, in
+    // the decoder as well as in metadata.
+    assert decode_png(hostile_png_chunk("gAMA", unhex("0001"))) is .Err(_)
+    assert decode_png(hostile_png_chunk("pHYs",
+        unhex("000000480000004809"))) is .Err(_)
+    assert decode_png(hostile_png_chunk("sRGB", unhex("000102"))) is .Err(_)
+    assert png_metadata(hostile_png_chunk("sRGB", unhex("09"))) is .Err(_)
+    // Reserved naming bit: third letter must be uppercase.
+    assert decode_png(hostile_png_chunk("abcD", unhex("00"))) is .Err(_)
+    assert png_metadata(hostile_png_chunk("abcD", unhex("00"))) is .Err(_)
+    // Duplicate gAMA: two individually valid chunks.
+    let dup = unhex("89504e470d0a1a0a")
+    let ihdr = Vec.new<u8>()
+    put_u32be(mut ihdr, 1)
+    put_u32be(mut ihdr, 1)
+    ihdr.push(8); ihdr.push(6); ihdr.push(0); ihdr.push(0); ihdr.push(0)
+    png_chunk(mut dup, "IHDR", ihdr)
+    png_chunk(mut dup, "gAMA", unhex("0000b18f"))
+    png_chunk(mut dup, "gAMA", unhex("0000b18f"))
+    png_chunk(mut dup, "IDAT",
+        std.compress.deflate.deflate_zlib(unhex("00ff0000ff")))
+    png_chunk(mut dup, "IEND", Vec.new<u8>())
+    assert decode_png(dup) is .Err(_)
+    assert png_metadata(dup) is .Err(_)
+}
+
+test "hostile png metadata incomplete and out of order rejected" {
+    // Header-only and IDAT-without-IEND files: metadata must not
+    // bless a file the decoder rejects as truncated.
+    let header_only = unhex("89504e470d0a1a0a")
+    let ihdr = Vec.new<u8>()
+    put_u32be(mut ihdr, 1)
+    put_u32be(mut ihdr, 1)
+    ihdr.push(8); ihdr.push(6); ihdr.push(0); ihdr.push(0); ihdr.push(0)
+    png_chunk(mut header_only, "IHDR", ihdr)
+    assert png_metadata(header_only) is .Err(_)
+    let no_iend = header_only.clone()
+    png_chunk(mut no_iend, "IDAT",
+        std.compress.deflate.deflate_zlib(unhex("00ff0000ff")))
+    assert png_metadata(no_iend) is .Err(_)
+    let no_idat = header_only.clone()
+    png_chunk(mut no_idat, "IEND", Vec.new<u8>())
+    assert png_metadata(no_idat) is .Err(_)
+    // tRNS before PLTE in a palette image, both readers.
+    let out = unhex("89504e470d0a1a0a")
+    let pihdr = Vec.new<u8>()
+    put_u32be(mut pihdr, 1)
+    put_u32be(mut pihdr, 1)
+    pihdr.push(8); pihdr.push(3); pihdr.push(0); pihdr.push(0); pihdr.push(0)
+    png_chunk(mut out, "IHDR", pihdr)
+    png_chunk(mut out, "tRNS", unhex("80"))
+    png_chunk(mut out, "PLTE", unhex("ff0000"))
+    png_chunk(mut out, "IDAT",
+        std.compress.deflate.deflate_zlib(unhex("0000")))
+    png_chunk(mut out, "IEND", Vec.new<u8>())
+    assert decode_png(out) is .Err(_)
+    assert png_metadata(out) is .Err(_)
+}
+
+test "hostile bmp gap payload and forged header fields rejected" {
+    let bmp = unwrap_bytes(encode_bmp(gradient()))
+    // Hidden payload in a gap between header and pixels: offset
+    // and file size are adjusted so only the gap is wrong.
+    let gap = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= 54 { break }
+        gap.push(bmp[i])
+        i = i + 1
+    }
+    gap[2] = (bmp.len() + 16).to_u8()
+    gap[10] = 70
+    let payload = std.bytes.of_str("<script>payload!")
+    let j: u64 = 0
+    loop {
+        if j >= payload.len() { break }
+        gap.push(payload[j])
+        j = j + 1
+    }
+    let k: u64 = 54
+    loop {
+        if k >= bmp.len() { break }
+        gap.push(bmp[k])
+        k = k + 1
+    }
+    assert decode_bmp(gap) is .Err(_)
+    // Forged size, reserved, DIB-size and palette-count fields.
+    let bad_size = bmp.clone()
+    bad_size[2] = 255; bad_size[3] = 255
+    assert decode_bmp(bad_size) is .Err(_)
+    let bad_reserved = bmp.clone()
+    bad_reserved[6] = 1
+    assert decode_bmp(bad_reserved) is .Err(_)
+    assert metadata(bad_reserved) is .Err(_)
+    let bad_dib = bmp.clone()
+    bad_dib[14] = 41
+    assert decode_bmp(bad_dib) is .Err(_)
+    assert metadata(bad_dib) is .Err(_)
+    let bad_palette = bmp.clone()
+    bad_palette[46] = 2
+    assert decode_bmp(bad_palette) is .Err(_)
+}
+
+// ---------- differential r3 regressions ----------
+
+fn chunk_bytes(name: str, body: Vec<u8>) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    png_chunk(mut out, name, body)
+    out
+}
+
+fn append_vec(move data: Vec<u8>, extra: Vec<u8>) -> Vec<u8> {
+    let i: u64 = 0
+    loop {
+        if i >= extra.len() { break }
+        data.push(extra[i])
+        i = i + 1
+    }
+    data
+}
+
+// 1x1 PNG of the given colour type with extra chunks before and
+// after IDAT; raw is the unfiltered scanline data.
+fn png_typed(color_type: u64, raw: Vec<u8>,
+             before: Vec<u8>, after_idat: Vec<u8>) -> Vec<u8> {
+    let out = unhex("89504e470d0a1a0a")
+    let ihdr = Vec.new<u8>()
+    put_u32be(mut ihdr, 1)
+    put_u32be(mut ihdr, 1)
+    ihdr.push(8)
+    ihdr.push(color_type.to_u8())
+    ihdr.push(0)
+    ihdr.push(0)
+    ihdr.push(0)
+    png_chunk(mut out, "IHDR", ihdr)
+    let with_before = append_vec(out, before)
+    png_chunk(mut with_before, "IDAT",
+        std.compress.deflate.deflate_zlib(raw))
+    let with_after = append_vec(with_before, after_idat)
+    png_chunk(mut with_after, "IEND", Vec.new<u8>())
+    with_after
+}
+
+fn png_rgba_extra(before: Vec<u8>, after_idat: Vec<u8>) -> Vec<u8> {
+    png_typed(6, unhex("00ff0000ff"), before, after_idat)
+}
+
+test "hostile png ancillary chunk ordering rejected" {
+    let gama = chunk_bytes("gAMA", unhex("0000b18f"))
+    let phys = chunk_bytes("pHYs", unhex("00000b1300000b1301"))
+    // Correct order decodes and reports.
+    let good = png_rgba_extra(append_vec(gama.clone(), phys.clone()),
+        Vec.new<u8>())
+    assert decode_png(good) is .Ok(_)
+    let meta = unwrap_meta(png_metadata(good))
+    assert meta.gamma_milli == 45455 && meta.density_x == 2835
+    // Colour/density chunks after IDAT are invalid, both paths.
+    assert decode_png(png_rgba_extra(Vec.new<u8>(), gama.clone())) is .Err(_)
+    assert png_metadata(png_rgba_extra(Vec.new<u8>(), gama)) is .Err(_)
+    assert decode_png(png_rgba_extra(Vec.new<u8>(), phys.clone())) is .Err(_)
+    assert png_metadata(png_rgba_extra(Vec.new<u8>(), phys)) is .Err(_)
+    // cHRM after PLTE (palette image), hIST with no PLTE, bKGD of
+    // the wrong length for RGBA, sBIT above the bit depth, and a
+    // tIME that is not a date.
+    let plte_chrm = append_vec(chunk_bytes("PLTE", unhex("ff0000")),
+        chunk_bytes("cHRM", Vec.filled<u8>(32, 0)))
+    assert decode_png(png_typed(3, unhex("0000"), plte_chrm,
+        Vec.new<u8>())) is .Err(_)
+    assert decode_png(png_rgba_extra(
+        chunk_bytes("hIST", unhex("0001")), Vec.new<u8>())) is .Err(_)
+    assert decode_png(png_rgba_extra(
+        chunk_bytes("bKGD", unhex("00")), Vec.new<u8>())) is .Err(_)
+    assert decode_png(png_rgba_extra(
+        chunk_bytes("sBIT", unhex("08080809")), Vec.new<u8>())) is .Err(_)
+    assert decode_png(png_rgba_extra(
+        chunk_bytes("tIME", unhex("07e81301250000")), Vec.new<u8>())) is .Err(_)
+    let dup_chrm = append_vec(
+        chunk_bytes("cHRM", Vec.filled<u8>(32, 0)),
+        chunk_bytes("cHRM", Vec.filled<u8>(32, 0)))
+    assert png_metadata(png_rgba_extra(dup_chrm, Vec.new<u8>())) is .Err(_)
+}
+
+test "hostile apng actl rejected by decoder reported by metadata" {
+    // acTL(2 frames) + fcTL + IDAT + fcTL + fdAT.
+    let apng = unhex("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489000000086163544c0000000200000000f38d93700000001a6663544c00000000000000010000000100000000000000000001001e000041503b7c0000000d49444154789c63f8cfc0f01f00050001ff89993d1d0000001a6663544c00000001000000010000000100000000000000000001001e0000da23d1a8000000116664415400000002789c6360f8cff01f00040101ff62e7e99c0000000049454e44ae426082")
+    assert decode_png(apng) is .Err(_)
+    assert decode(apng) is .Err(_)
+    let meta = unwrap_meta(png_metadata(apng))
+    assert meta.animated && meta.frames == 2
+    // acTL after IDAT, fdAT without acTL, and a frame count that
+    // disagrees with the fcTL chunks are malformed everywhere.
+    let actl = chunk_bytes("acTL", unhex("0000000200000000"))
+    assert png_metadata(png_rgba_extra(Vec.new<u8>(), actl.clone())) is .Err(_)
+    let fdat = chunk_bytes("fdAT", unhex("00000002"))
+    assert decode_png(png_rgba_extra(Vec.new<u8>(), fdat.clone())) is .Err(_)
+    assert png_metadata(png_rgba_extra(Vec.new<u8>(), fdat)) is .Err(_)
+    assert png_metadata(png_rgba_extra(actl, Vec.new<u8>())) is .Err(_)
+}
+
+test "hostile png iccp bomb and forged profile rejected" {
+    // A real sRGB ICC profile (588 bytes) in iCCP decodes.
+    let good = unhex("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000016f69434350735247420000789c7591bb4bc35014c67fad4a7d541c141111ec50c5414114a4a3d6c1a588d40a565d9ad887d0a4216991e22ab838080ea28bafc1ff4057c15541101441c4d9d1d72212cf6d0a15d11b6ece8fefdeef70f205fcb1bc6e38f5e36098453b3e150dcd271742816782f4d244279194ee5813333331fe5d1fb7f854bd1952bdfebff7e76a594e3b3af81a85c774cb2e0acb34c4568b96e24de10e3d975a163e101eb46540e14ba56b1e3f29ce7afca6d84ec427c1af7a86b23f58fbc17ace36840784c346bea457e7515f124c9b73b352bb65f7e010678a2821344aac90a7c890545332fbdb375cf14d53108f2e6f8b32b638b2e4c43b286a49baa6a566444fcb93a7ac72ff9da793191df1ba07a3d0f0e8baaf7d10d886af2dd7fd3c74ddaf23a87b8073b3e62f484e9177d1b76a5a781fdad6e1f4a2a6693b70b6015df756ca4e55a43ad9fe4c065e4ea03509edd7d0bce865553de7f80e126bf28bae60770ffae57edbd237541668304b582d390000000d49444154789c63f8cfc0f01f00050001ff89993d1d0000000049454e44ae426082")
+    assert decode_png(good) is .Ok(_)
+    assert png_metadata(good) is .Ok(_)
+    // Forged profile (no ICC header), duplicate iCCP, and iCCP
+    // together with sRGB.
+    let forged = unhex("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000001269434350735247420000789caba8181e0000d0c45dc137fc88b30000000d49444154789c63f8cfc0f01f00050001ff89993d1d0000000049454e44ae426082")
+    assert decode_png(forged) is .Err(_)
+    assert png_metadata(forged) is .Err(_)
+    let iccp_body = std.bytes.of_str("a")
+    iccp_body.push(0)
+    iccp_body.push(0)
+    let compressed = std.compress.deflate.deflate_zlib(
+        Vec.filled<u8>(200, 120))
+    let body = append_vec(iccp_body, compressed)
+    let dup = append_vec(chunk_bytes("iCCP", body.clone()),
+        chunk_bytes("iCCP", body.clone()))
+    assert decode_png(png_rgba_extra(dup, Vec.new<u8>())) is .Err(_)
+    let with_srgb = append_vec(chunk_bytes("iCCP", body),
+        chunk_bytes("sRGB", unhex("00")))
+    assert decode_png(png_rgba_extra(with_srgb, Vec.new<u8>())) is .Err(_)
+    // Bomb: a profile expanding past the 16 MiB cap.
+    let bomb_body = std.bytes.of_str("bomb")
+    bomb_body.push(0)
+    bomb_body.push(0)
+    let bomb = append_vec(bomb_body,
+        std.compress.deflate.deflate_zlib(Vec.filled<u8>(16777217, 0)))
+    let bomb_png = png_rgba_extra(chunk_bytes("iCCP", bomb), Vec.new<u8>())
+    assert decode_png(bomb_png) is .Err(_)
+    assert png_metadata(bomb_png) is .Err(_)
+}
+
+test "hostile jpeg arithmetic coding marker reported" {
+    // SOF9: arithmetic sequential, not progressive, not Huffman.
+    let sof9 = unhex("ffd8ffc9000b080010000801011100ffd9")
+    let meta = unwrap_meta(jpeg_metadata(sof9))
+    assert meta.arithmetic && !meta.progressive
+    assert meta.width == 8 && meta.height == 16
+    // SOF10: arithmetic and progressive.
+    let sof10 = unhex("ffd8ffca000b080010000801011100ffd9")
+    let meta10 = unwrap_meta(jpeg_metadata(sof10))
+    assert meta10.arithmetic && meta10.progressive
+    // DAC segment with an arithmetic frame is named in parts.
+    let dac_arith = unhex("ffd8ffcc000c00000000000000000000ffc9000b080010000801011100ffd9")
+    let meta_dac = unwrap_meta(jpeg_metadata(dac_arith))
+    assert meta_dac.arithmetic && meta_dac.parts[1] == "DAC"
+    // DAC on a Huffman frame, Huffman tables on an arithmetic
+    // frame, and a DAC segment that is not whole pairs.
+    let dac_huff = unhex("ffd8ffcc000c00000000000000000000ffc0000b080010000801011100ffd9")
+    assert jpeg_metadata(dac_huff) is .Err(_)
+    let dht_arith = unhex("ffd8ffc4000c00000000000000000000ffc9000b080010000801011100ffd9")
+    assert jpeg_metadata(dht_arith) is .Err(_)
+    let dac_odd = unhex("ffd8ffcc0005000000ffc9000b080010000801011100ffd9")
+    assert jpeg_metadata(dac_odd) is .Err(_)
+}
+
+test "hostile gif lzw bomb and truncated structure rejected" {
+    // Three-frame GIF89a from a reference encoder.
+    let multi = unhex("4749463839610800080080000000000000000021ff0b4e45545343415045322e30030100000021f904000a0000002c000000000800080000081e00010410304020c181051102206830614286031b3654a81022c4870f03020021f904010a0000002c000000000800080000081e00030818004020c181051106206830614286031b3654a81022c4870f03020021f904010a0000002c000000000800080000081e00050c00104020c18105110a206830614286031b3654a81022c4870f0302003b")
+    let meta = unwrap_meta(metadata(multi))
+    assert meta.animated && meta.frames == 3
+    assert meta.width == 8 && meta.height == 8
+    // A header alone, a huge-canvas header alone, and a header
+    // with a colour table but no image are not GIFs.
+    assert metadata(unhex("47494638396110000800f00000000000ffffff")) is .Err(_)
+    assert metadata(unhex("474946383961ffffffff700000")) is .Err(_)
+    assert format_name(unhex("474946383961ffffffff700000")) == ""
+    // LZW stream expanding past its 1x1 frame (bomb), one
+    // expanding short of its 2x2 frame, and a frame larger than
+    // the logical screen.
+    assert metadata(unhex("474946383961010001007000002c0000000001000100000202840b003b")) is .Err(_)
+    assert metadata(unhex("474946383961020002007000002c00000000020002000002024401003b")) is .Err(_)
+    assert metadata(unhex("474946383961020002007000002c00000000040004000002024401003b")) is .Err(_)
+    // Trailing payload behind the trailer.
+    let valid = unhex("474946383761100008008000000000000000002c00000000100008000008150001081c48b0a0c18308132a5cc8b0a1c387080302003b")
+    assert metadata(append_text(valid, "MZ")) is .Err(_)
+}
+
+test "bmp rle8 rle4 decode and hostile streams rejected" {
+    // RLE8 4x2: bottom row all green, top blue/green/red/red.
+    let rle8 = unhex("424d50000000000000004200000028000000040000000200000001000800010000000e000000130b0000130b00000300000000000000ff00000000ff00000000ff000401000000030001020001020001")
+    let img = unwrap_img(decode_bmp(rle8))
+    assert_px(img, 0, 0, 0, 0, 255, 255)
+    assert_px(img, 1, 0, 0, 255, 0, 255)
+    assert_px(img, 2, 0, 255, 0, 0, 255)
+    assert_px(img, 3, 1, 0, 255, 0, 255)
+    let meta = unwrap_meta(metadata(rle8))
+    assert meta.color == "8bpp-rle" && meta.width == 4
+    // Run crossing a row, missing end escape, trailing bytes,
+    // palette index out of range, top-down RLE, and an image-size
+    // field that disagrees with the stream present.
+    assert decode_bmp(unhex("424d480000000000000042000000280000000400000002000000010008000100000006000000130b0000130b00000300000000000000ff00000000ff00000000ff00060100000001")) is .Err(_)
+    assert decode_bmp(unhex("424d480000000000000042000000280000000400000002000000010008000100000006000000130b0000130b00000300000000000000ff00000000ff00000000ff00040100000402")) is .Err(_)
+    assert decode_bmp(unhex("424d520000000000000042000000280000000400000002000000010008000100000010000000130b0000130b00000300000000000000ff00000000ff00000000ff0004010000000300010200010200010000")) is .Err(_)
+    assert decode_bmp(unhex("424d460000000000000042000000280000000400000002000000010008000100000004000000130b0000130b00000300000000000000ff00000000ff00000000ff0004090001")) is .Err(_)
+    assert decode_bmp(unhex("424d5000000000000000420000002800000004000000feffffff01000800010000000e000000130b0000130b00000300000000000000ff00000000ff00000000ff000401000000030001020001020001")) is .Err(_)
+    assert decode_bmp(unhex("424d500000000000000042000000280000000400000002000000010008000100000004000000130b0000130b00000300000000000000ff00000000ff00000000ff000401000000030001020001020001")) is .Err(_)
+    // RLE4 4x2 (nibble runs and an absolute run) and plain
+    // 4bpp BI_RGB; palette entry i is (16i, 0, 0).
+    let rle4 = unhex("424d80000000000000007600000028000000040000000200000001000400020000000a000000130b0000130b00001000000000000000000000000000100000002000000030000000400000005000000060000000700000008000000090000000a0000000b0000000c0000000d0000000e0000000f00004120000000421010001")
+    let img4 = unwrap_img(decode_bmp(rle4))
+    assert_px(img4, 0, 0, 32, 0, 0, 255)
+    assert_px(img4, 1, 0, 16, 0, 0, 255)
+    assert_px(img4, 0, 1, 16, 0, 0, 255)
+    assert_px(img4, 1, 1, 32, 0, 0, 255)
+    assert unwrap_meta(metadata(rle4)).color == "4bpp-rle"
+    let bmp4 = unhex("424d7a0000000000000076000000280000000300000001000000010004000000000004000000130b0000130b00001000000000000000000000000000100000002000000030000000400000005000000060000000700000008000000090000000a0000000b0000000c0000000d0000000e0000000f00012100000")
+    let img_bmp4 = unwrap_img(decode_bmp(bmp4))
+    assert_px(img_bmp4, 0, 0, 16, 0, 0, 255)
+    assert_px(img_bmp4, 1, 0, 32, 0, 0, 255)
+    assert_px(img_bmp4, 2, 0, 16, 0, 0, 255)
+}
+
+test "ppm maxval 65535 16-bit samples and kind byte trap" {
+    // P5 greyscale, maxval 65535, samples 65535 and 32768.
+    let pgm = std.bytes.of_str("P5\n2 1\n65535\n")
+    pgm.push(255); pgm.push(255); pgm.push(128); pgm.push(0)
+    let grey = unwrap_img(decode_ppm(pgm))
+    assert_px(grey, 0, 0, 255, 255, 255, 255)
+    assert_px(grey, 1, 0, 128, 128, 128, 255)
+    assert unwrap_meta(metadata(pgm)).bit_depth == 16
+    // ASCII P3 at maxval 65535, and the maxval 256 boundary
+    // (two-byte samples, 256 scales to 255, 128 to 128).
+    let ascii = unwrap_img(decode_ppm(
+        std.bytes.of_str("P3 1 1 65535 65535 32768 0")))
+    assert_px(ascii, 0, 0, 255, 128, 0, 255)
+    let boundary = std.bytes.of_str("P6 1 1 256 ")
+    boundary.push(1); boundary.push(0)
+    boundary.push(0); boundary.push(128)
+    boundary.push(0); boundary.push(0)
+    assert_px(unwrap_img(decode_ppm(boundary)), 0, 0, 255, 128, 0, 255)
+    // Truncated odd byte and a 16-bit sample above maxval.
+    let truncated = std.bytes.of_str("P6 1 1 65535 ")
+    truncated.push(255); truncated.push(255); truncated.push(0)
+    assert decode_ppm(truncated) is .Err(_)
+    let over = std.bytes.of_str("P5 1 1 1000 ")
+    over.push(255); over.push(255)
+    assert decode_ppm(over) is .Err(_)
+    // A kind byte below '0' must be an error, not a trap.
+    assert decode_ppm(std.bytes.of_str("P\n1 1 255 x")) is .Err(_)
+    assert decode(std.bytes.of_str("P\u{0}1 1 255 x")) is .Err(_)
+}
+
+test "png unfilter all five filters in place" {
+    // 3x5 RGBA from a reference encoder, one filter per row
+    // (None, Sub, Up, Average, Paeth).
+    let png = unhex("89504e470d0a1a0a0000000d4948445200000003000000050806000000807156a20000003749444154789c636038c1f05f6315e3ff801ea6ff8c5c878dfe6b3c6264006126aedf460c30cc2c1295d220f95e8a01845920a28c600c00d1ba1413ee03e06b0000000049454e44ae426082")
+    let img = unwrap_img(decode_png(png))
+    assert_px(img, 0, 0, 0, 200, 0, 255)
+    assert_px(img, 2, 1, 90, 135, 52, 255)
+    assert_px(img, 1, 2, 60, 160, 101, 255)
+    assert_px(img, 2, 3, 110, 125, 152, 255)
+    assert_px(img, 2, 4, 120, 120, 202, 255)
+}
+
+test "resize cap decision boundary" {
+    // The output cap is the Image pixel cap, with no ratio limit:
+    // a 1x1 source upscales freely within it, and anything past
+    // it is an error before allocation.
+    let one = unwrap_img(Image.solid(1, 1, pixel(9, 8, 7)))
+    let up = unwrap_img(one.resize_bilinear(64, 64))
+    assert_px(up, 63, 63, 9, 8, 7, 255)
+    assert one.resize_nearest(268435456, 2) is .Err(_)
+    assert one.resize_bilinear(2, 268435456) is .Err(_)
+}
+
+
+// ---------- differential r4 regressions ----------
+// Round 4 probe (fixtures cross-checked against Pillow 10.2.0:
+// it masks an out-of-range tRNS sample to transparency, caps
+// decompressed zTXt/iTXt text, and ignores BMP channel masks and
+// image-size fields; the GIF/JPEG fixtures are Pillow output or
+// hand-packed LZW/marker streams) found each vector below
+// accepted before the fix.
+
+fn png_typed_depth(color_type: u64, depth: u64, raw: Vec<u8>,
+                   before: Vec<u8>) -> Vec<u8> {
+    let out = unhex("89504e470d0a1a0a")
+    let ihdr = Vec.new<u8>()
+    put_u32be(mut ihdr, 2)
+    put_u32be(mut ihdr, 1)
+    ihdr.push(depth.to_u8()); ihdr.push(color_type.to_u8())
+    ihdr.push(0); ihdr.push(0); ihdr.push(0)
+    png_chunk(mut out, "IHDR", ihdr)
+    let with_before = append_vec(out, before)
+    png_chunk(mut with_before, "IDAT",
+        std.compress.deflate.deflate_zlib(raw))
+    png_chunk(mut with_before, "IEND", Vec.new<u8>())
+    with_before
+}
+
+test "hostile png trns sample range and metadata plte parity" {
+    // 16-bit grey tRNS matches the raw sample exactly: 0x8000 is
+    // transparent, 0x8001 is not, both scale to grey 128.
+    let img = unwrap_img(decode_png(png_typed_depth(0, 16,
+        unhex("0080008001"), chunk_bytes("tRNS", unhex("8000")))))
+    assert_px(img, 0, 0, 128, 128, 128, 0)
+    assert_px(img, 1, 0, 128, 128, 128, 255)
+    // A tRNS sample of 256 at depth 8 is outside the sample
+    // range: some readers mask it to 0 (transparent), others
+    // never match it (opaque). Rejected in both paths, grey
+    // and RGB alike.
+    assert decode_png(png_typed_depth(0, 8, unhex("000506"),
+        chunk_bytes("tRNS", unhex("0100")))) is .Err(_)
+    assert png_metadata(png_typed_depth(0, 8, unhex("000506"),
+        chunk_bytes("tRNS", unhex("0100")))) is .Err(_)
+    assert decode_png(png_typed(2, unhex("00000000"),
+        chunk_bytes("tRNS", unhex("010000000000")),
+        Vec.new<u8>())) is .Err(_)
+    // Metadata must not bless PLTE/tRNS shapes the decoder
+    // rejects: palette image with no PLTE, PLTE on greyscale,
+    // tRNS of the wrong length, tRNS on RGBA, and a palette
+    // with more entries than the bit depth allows.
+    assert png_metadata(png_typed(3, unhex("0000"),
+        Vec.new<u8>(), Vec.new<u8>())) is .Err(_)
+    assert png_metadata(png_typed(0, unhex("0007"),
+        chunk_bytes("PLTE", unhex("ff0000")), Vec.new<u8>())) is .Err(_)
+    assert png_metadata(png_typed(0, unhex("0005"),
+        chunk_bytes("tRNS", unhex("000500")), Vec.new<u8>())) is .Err(_)
+    assert png_metadata(png_typed(6, unhex("0001020304"),
+        chunk_bytes("tRNS", unhex("0001")), Vec.new<u8>())) is .Err(_)
+    assert png_metadata(png_typed_depth(3, 1, unhex("0080"),
+        chunk_bytes("PLTE", Vec.filled<u8>(12, 0)))) is .Err(_)
+    assert decode_png(png_typed_depth(3, 1, unhex("0080"),
+        chunk_bytes("PLTE", Vec.filled<u8>(12, 0)))) is .Err(_)
+}
+
+test "hostile png ztxt itxt text bomb rejected" {
+    // Small compressed text is fine in both forms.
+    let small = std.bytes.of_str("Comment")
+    small.push(0); small.push(0)
+    let small_ztxt = append_vec(small,
+        std.compress.deflate.deflate_zlib(std.bytes.of_str("hello")))
+    assert decode_png(png_rgba_extra(
+        chunk_bytes("zTXt", small_ztxt), Vec.new<u8>())) is .Ok(_)
+    // A zTXt expanding past the 1 MiB text cap is a bomb, not
+    // metadata, in the decoder and in png_metadata alike; so is
+    // a compressed iTXt, and zTXt bytes that are not zlib at all.
+    let body = std.bytes.of_str("Comment")
+    body.push(0); body.push(0)
+    let bomb = append_vec(body,
+        std.compress.deflate.deflate_zlib(Vec.filled<u8>(2000000, 65)))
+    assert decode_png(png_rgba_extra(
+        chunk_bytes("zTXt", bomb.clone()), Vec.new<u8>())) is .Err(_)
+    assert png_metadata(png_rgba_extra(
+        chunk_bytes("zTXt", bomb), Vec.new<u8>())) is .Err(_)
+    let ibody = std.bytes.of_str("Comment")
+    ibody.push(0); ibody.push(1); ibody.push(0)
+    ibody.push(0); ibody.push(0)
+    let ibomb = append_vec(ibody,
+        std.compress.deflate.deflate_zlib(Vec.filled<u8>(2000000, 66)))
+    assert decode_png(png_rgba_extra(
+        chunk_bytes("iTXt", ibomb), Vec.new<u8>())) is .Err(_)
+    assert png_metadata(png_rgba_extra(
+        chunk_bytes("iTXt", ibomb.clone()), Vec.new<u8>())) is .Err(_)
+    let bad = std.bytes.of_str("K")
+    bad.push(0); bad.push(0); bad.push(120); bad.push(156); bad.push(255)
+    assert decode_png(png_rgba_extra(
+        chunk_bytes("zTXt", bad), Vec.new<u8>())) is .Err(_)
+}
+
+test "hostile gif gce disposal and dangling extension rejected" {
+    // Pillow GIF87a 2x2, GCE disposal=2, two-entry global table.
+    let valid = unhex("47494638376102000200810000ff000000000000000000000021f90408000000002c0000000002000200000806000108041010003b")
+    assert metadata(valid) is .Ok(_)
+    // Reserved disposal method 7.
+    assert metadata(unhex("47494638376102000200810000ff000000000000000000000021f9041c000000002c0000000002000200000806000108041010003b")) is .Err(_)
+    // Two graphic control extensions before one image, and one
+    // left dangling before the trailer.
+    assert metadata(unhex("47494638376102000200810000ff000000000000000000000021f904080000000021f90408000000002c0000000002000200000806000108041010003b")) is .Err(_)
+    assert metadata(unhex("47494638376102000200810000ff000000000000000000000021f90408000000002c00000000020002000008060001080410100021f90408000000003b")) is .Err(_)
+    // A graphic control extension with extra sub-blocks after
+    // its fixed block is malformed, not a longer extension.
+    assert metadata(unhex("47494638376102000200810000ff000000000000000000000021f904080000000121f90408000000002c0000000002000200000806000108041010003b")) is .Err(_)
+}
+
+test "hostile jpeg restart trailing truncated dri rejected" {
+    // One well-formed DRI segment before the frame is fine.
+    assert jpeg_metadata(unhex("ffd8ffdd00040004ffc0000b080010000801011100ffd9")) is .Ok(_)
+    // Restart marker and stuffed FF00 byte in the header, a
+    // second SOI, trailing payload after EOI, and a header that
+    // simply stops after the frame (no SOS, no EOI).
+    assert jpeg_metadata(unhex("ffd8ffd0ffc0000b080010000801011100ffd9")) is .Err(_)
+    assert jpeg_metadata(unhex("ffd8ff0000ffc0000b080010000801011100ffd9")) is .Err(_)
+    assert jpeg_metadata(unhex("ffd8ffd8ffc0000b080010000801011100ffd9")) is .Err(_)
+    assert jpeg_metadata(append_text(
+        unhex("ffd8ffc0000b080010000801011100ffd9"), "MZ")) is .Err(_)
+    assert jpeg_metadata(unhex("ffd8ffc0000b080010000801011100")) is .Err(_)
+    // DRI that is not one 16-bit interval, and a duplicate DRI
+    // redefining the restart interval.
+    assert jpeg_metadata(unhex("ffd8ffdd000300ffc0000b080010000801011100ffd9")) is .Err(_)
+    assert jpeg_metadata(unhex("ffd8ffdd00040004ffdd00040008ffc0000b080010000801011100ffd9")) is .Err(_)
+}
+
+test "hostile bmp v4 channel masks rejected" {
+    // BITMAPV4HEADER 32bpp, pixel bytes 01 02 03 04: standard
+    // masks read as B=1 G=2 R=3 A=4, as this decoder does.
+    let img = unwrap_img(decode_bmp(unhex("424d7e000000000000007a0000006c0000000100000001000000010020000000000004000000130b0000130b000000000000000000000000ff0000ff0000ff000000000000ff0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001020304")))
+    assert_px(img, 0, 0, 3, 2, 1, 4)
+    // Masks naming the opposite channel order, and overlapping
+    // red/green masks, would make a mask-aware reader see
+    // different colours from the same bytes.
+    assert decode_bmp(unhex("424d7e000000000000007a0000006c0000000100000001000000010020000000000004000000130b0000130b00000000000000000000ff00000000ff00000000ff00000000ff0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001020304")) is .Err(_)
+    assert decode_bmp(unhex("424d7e000000000000007a0000006c0000000100000001000000010020000000000004000000130b0000130b000000000000000000000000ff000000ff00ff000000000000ff0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001020304")) is .Err(_)
+    // Metadata checks the file-size field too: a header sliced
+    // off a longer file does not describe the bytes present.
+    let bmp = unwrap_bytes(encode_bmp(gradient()))
+    assert metadata(bmp.slice(0, 54)) is .Err(_)
+}
+
+test "transform 1px crop overflow blur huge radius png determinism" {
+    let one = unwrap_img(Image.solid(1, 1, pixel(3, 4, 5)))
+    assert_px(unwrap_img(one.resize_bilinear(1, 1)), 0, 0, 3, 4, 5, 255)
+    assert_px(unwrap_img(one.resize_nearest(1, 3)), 0, 2, 3, 4, 5, 255)
+    assert one.crop(18446744073709551615, 0, 1, 1) is .Err(_)
+    assert one.crop(0, 18446744073709551615, 1, 1) is .Err(_)
+    // Radius at the 10^12 cap on a 2x1 black/white image: the
+    // clamped window average is just under 127.5, so 127.
+    let img = unwrap_img(Image.new(2, 1))
+    img.set(0, 0, pixel(0, 0, 0))
+    img.set(1, 0, pixel(255, 255, 255))
+    let blurred = unwrap_img(img.box_blur(1000000000000))
+    assert px(blurred, 0, 0).r == 127
+    assert px(blurred, 1, 0).r == 128
+    // Encoding is deterministic: same image, same bytes.
+    let a = unwrap_bytes(encode_png(gradient()))
+    let b = unwrap_bytes(encode_png(gradient()))
+    assert a == b
+    let c = unwrap_bytes(encode_png_with_text(gradient(), "Title", "x"))
+    let d = unwrap_bytes(encode_png_with_text(gradient(), "Title", "x"))
+    assert c == d
+}
+
+// ---------- differential r5 regressions ----------
+// Round 5 probe (Pillow 10.2.0 fixtures mutated field by field):
+// Pillow's getexif keeps the last of two EXIF orientation
+// entries where this reader kept the first; it ignores the JFIF
+// thumbnail dimensions entirely, accepting a claimed thumbnail
+// with no bytes and payload bytes past a 0x0 thumbnail; libjpeg
+// refuses SOF sampling nibbles outside 1..4, duplicate component
+// IDs and quantisation selectors above 3 at load time; Pillow
+// reports PNG gAMA 0 and pHYs 0 densities as real values; it
+// ignores BMP palette reserved bytes; and its Netpbm reader
+// treats VT/FF as whitespace (C isspace) where the Netpbm spec
+// lists only blank, TAB, CR and LF -- this package already
+// rejected VT/FF, pinned below so it stays that way.
+
+test "hostile jpeg duplicate exif orientation rejected" {
+    // Two orientation entries, 3 then 6 and 6 then 3: first-wins
+    // and last-wins readers display different rotations.
+    assert jpeg_metadata(unhex("ffd8ffe1002e45786966000049492a0008000000020012010300010000000300000012010300010000000600000000000000ffc0000b080010000801011100ffd9")) is .Err(_)
+    assert jpeg_metadata(unhex("ffd8ffe1002e45786966000049492a0008000000020012010300010000000600000012010300010000000300000000000000ffc0000b080010000801011100ffd9")) is .Err(_)
+    // Even agreeing duplicates, and a forged BYTE entry in front
+    // of a good SHORT one, are ambiguous about which entry a
+    // reader trusts.
+    assert jpeg_metadata(unhex("ffd8ffe1002e45786966000049492a0008000000020012010300010000000600000012010300010000000600000000000000ffc0000b080010000801011100ffd9")) is .Err(_)
+    assert jpeg_metadata(unhex("ffd8ffe1002e45786966000049492a0008000000020012010100010000000600000012010300010000000300000000000000ffc0000b080010000801011100ffd9")) is .Err(_)
+    // One orientation among other tags still reads normally.
+    let meta = unwrap_meta(jpeg_metadata(unhex("ffd8ffe1002e45786966000049492a000800000002000f010200010000004100000012010300010000000600000000000000ffc0000b080010000801011100ffd9")))
+    assert meta.orientation == 6
+}
+
+test "hostile jpeg jfif thumbnail mismatch rejected" {
+    // A 1x1 thumbnail carried exactly is fine.
+    assert jpeg_metadata(unhex("ffd8ffe000134a464946000101010048004801010a141effc000110801e0028003012200021101031101ffd9")) is .Ok(_)
+    // Claimed 2x2 thumbnail with no thumbnail bytes, payload
+    // bytes past a 0x0 thumbnail, and one byte past a 1x1
+    // thumbnail: truncated thumbnail or hidden payload,
+    // depending on the reader.
+    assert jpeg_metadata(unhex("ffd8ffe000104a46494600010101004800480202ffc000110801e0028003012200021101031101ffd9")) is .Err(_)
+    assert jpeg_metadata(unhex("ffd8ffe000164a464946000101010048004800005041594c4421ffc000110801e0028003012200021101031101ffd9")) is .Err(_)
+    assert jpeg_metadata(unhex("ffd8ffe000144a464946000101010048004801010a141e63ffc000110801e0028003012200021101031101ffd9")) is .Err(_)
+    // JFIF segments too short for the fixed 14-byte header
+    // (thumbnail dimensions missing or half present).
+    assert jpeg_metadata(unhex("ffd8ffe0000e4a4649460001010100480048ffc000110801e0028003012200021101031101ffd9")) is .Err(_)
+    assert jpeg_metadata(unhex("ffd8ffe0000f4a464946000101010048004800ffc000110801e0028003012200021101031101ffd9")) is .Err(_)
+    // Zero density on either axis is not a density.
+    assert jpeg_metadata(unhex("ffd8ffe000104a46494600010101000000480000ffc000110801e0028003012200021101031101ffd9")) is .Err(_)
+    assert jpeg_metadata(unhex("ffd8ffe000104a46494600010101004800000000ffc000110801e0028003012200021101031101ffd9")) is .Err(_)
+}
+
+test "hostile jpeg sof sampling and component ids rejected" {
+    // 640x480, three components: IDs 1/2/3, sampling 22/11/11,
+    // quantisation selectors 0/1/1 (bytes 30..38).
+    let jpeg = unhex("ffd8ffe000104a46494600010101004800480000ffc000110801e0028003012200021101031101ffd9")
+    assert jpeg_metadata(jpeg) is .Ok(_)
+    // Sampling nibbles of 0 or above 4 on either axis.
+    let samp = [0u64, 16, 1, 85, 81, 21]
+    let i: u64 = 0
+    loop {
+        if i >= samp.len() { break }
+        let bad = jpeg.clone()
+        bad[31] = samp[i].to_u8()
+        assert jpeg_metadata(bad) is .Err(_)
+        i = i + 1
+    }
+    // Duplicate component ID, and quantisation selectors
+    // outside 0..3.
+    let dup_id = jpeg.clone()
+    dup_id[33] = 1
+    assert jpeg_metadata(dup_id) is .Err(_)
+    let bad_qt = jpeg.clone()
+    bad_qt[32] = 4
+    assert jpeg_metadata(bad_qt) is .Err(_)
+    let bad_qt2 = jpeg.clone()
+    bad_qt2[38] = 255
+    assert jpeg_metadata(bad_qt2) is .Err(_)
+    // Five components is past the frame limit, and a single
+    // component sampling 4x4 stays legal (the sampling-sum
+    // limit binds interleaved scans, not the frame header).
+    assert jpeg_metadata(unhex("ffd8ffc000170801e0028005012200021101031101041100051100ffd9")) is .Err(_)
+    assert jpeg_metadata(unhex("ffd8ffc0000b080010000801014400ffd9")) is .Ok(_)
+}
+
+test "hostile png gama phys zero rejected" {
+    // gAMA 0 would report as gamma_milli 0, the absent value.
+    assert decode_png(png_rgba_extra(
+        chunk_bytes("gAMA", unhex("00000000")), Vec.new<u8>())) is .Err(_)
+    assert png_metadata(png_rgba_extra(
+        chunk_bytes("gAMA", unhex("00000000")), Vec.new<u8>())) is .Err(_)
+    // pHYs zero on either axis, metre unit and aspect alike.
+    assert decode_png(png_rgba_extra(
+        chunk_bytes("pHYs", unhex("0000000000000b1301")),
+        Vec.new<u8>())) is .Err(_)
+    assert png_metadata(png_rgba_extra(
+        chunk_bytes("pHYs", unhex("00000b130000000001")),
+        Vec.new<u8>())) is .Err(_)
+    assert decode_png(png_rgba_extra(
+        chunk_bytes("pHYs", unhex("000000000000000100")),
+        Vec.new<u8>())) is .Err(_)
+    assert png_metadata(png_rgba_extra(
+        chunk_bytes("pHYs", unhex("000000010000000000")),
+        Vec.new<u8>())) is .Err(_)
+}
+
+fn palette_bmp_r5() -> Vec<u8> {
+    // 2x1 8bpp palette BMP, two declared-used entries (red,
+    // green) but the full 256-entry palette present before the
+    // pixel row, as Pillow writes it.
+    let data = unhex("424d3a040000000000003604000028000000020000000100000001000800000000000800000000000000000000000200000000000000")
+    let entry: u64 = 0
+    loop {
+        if entry >= 256 { break }
+        if entry == 0 {
+            data.push(0); data.push(0); data.push(255); data.push(0)
+        } else if entry == 1 {
+            data.push(0); data.push(255); data.push(0); data.push(0)
+        } else {
+            data.push(0); data.push(0); data.push(0); data.push(0)
+        }
+        entry = entry + 1
+    }
+    data.push(0); data.push(1); data.push(0); data.push(0)
+    data
+}
+
+test "hostile bmp palette reserved byte rejected" {
+    let bmp = palette_bmp_r5()
+    let img = unwrap_img(decode_bmp(bmp))
+    assert_px(img, 0, 0, 255, 0, 0, 255)
+    assert metadata(bmp) is .Ok(_)
+    // Reserved byte set on a used entry, and on an entry past
+    // the declared-used count: alpha to one reader, payload
+    // to another, ignored here -- so rejected, decoder and
+    // metadata alike.
+    let used = bmp.clone()
+    used[54 + 3] = 255
+    assert decode_bmp(used) is .Err(_)
+    assert metadata(used) is .Err(_)
+    let unused = bmp.clone()
+    unused[54 + 200 * 4 + 3] = 128
+    assert decode_bmp(unused) is .Err(_)
+    assert metadata(unused) is .Err(_)
+    // A direct-colour BMP declaring a palette is refused by
+    // metadata as by the decoder.
+    let direct = unwrap_bytes(encode_bmp(gradient()))
+    direct[46] = 2
+    assert decode_bmp(direct) is .Err(_)
+    assert metadata(direct) is .Err(_)
+}
+
+test "hostile netpbm vt ff are not whitespace" {
+    // Netpbm whitespace is blank, TAB, CR and LF only. VT (11)
+    // and FF (12) are C isspace, and lenient readers accept
+    // them in every position below; here they are errors, so
+    // the raster cannot shift relative to a spec reader.
+    let raster = unhex("c81e28")
+    let cases = [
+        "P6\u{b}1 1 255\n", "P6\u{c}1 1 255\n",
+        "P6 1\u{b}1 255\n", "P6 1 1 255\u{b}", "P6 1 1 255\u{c}",
+    ]
+    let i: u64 = 0
+    loop {
+        if i >= cases.len() { break }
+        let data = append_vec(std.bytes.of_str(cases[i]), raster.clone())
+        assert decode_ppm(data) is .Err(_)
+        assert metadata(data) is .Err(_)
+        i = i + 1
+    }
+    // VT/FF trailing a binary raster, and inside ASCII samples.
+    let trailing = append_vec(
+        std.bytes.of_str("P6 1 1 255\n"), raster.clone())
+    trailing.push(11)
+    assert decode_ppm(trailing) is .Err(_)
+    assert decode_ppm(std.bytes.of_str(
+        "P3 1 1 255 200\u{b}30 40")) is .Err(_)
+    assert decode_ppm(std.bytes.of_str(
+        "P3\u{c}1 1 255 200 30 40")) is .Err(_)
+    // TAB/CR/LF/blank separators still decode.
+    let ok = append_vec(std.bytes.of_str("P6\t1\r1 255\n"), raster)
+    assert_px(unwrap_img(decode_ppm(ok)), 0, 0, 200, 30, 40, 255)
+}
+
+test "audit: two-byte netpbm magic is an error not an underflow" {
+    assert decode_ppm(std.bytes.of_str("P\u{0}")) is .Err(_)
+    assert decode_ppm(std.bytes.of_str("P ")) is .Err(_)
+    assert decode_ppm(std.bytes.of_str("P")) is .Err(_)
+    assert decode(std.bytes.of_str("P\u{0}")) is .Err(_)
+    // raw > maxv in every raster form: binary 8/16-bit and ASCII.
+    let over8 = std.bytes.of_str("P5 1 1 15 ")
+    over8.push(16)
+    assert decode_ppm(over8) is .Err(_)
+    assert decode_ppm(std.bytes.of_str("P2 1 1 15 16")) is .Err(_)
 }
