@@ -2870,10 +2870,1123 @@ fn gif_lzw_pixel_count(stream: Vec<u8>, min_code: u64,
     .Ok(output)
 }
 
-// Decode by sniffing the header: PNG, BMP and PPM/PGM produce
-// pixels. JPEG and GIF headers are readable through metadata();
-// their pixel data uses coding this package does not implement,
-// and decode() says so instead of guessing.
+// ---------- JPEG pixel decoding ----------
+//
+// Baseline / extended-sequential Huffman DCT decoding (SOF0/SOF1,
+// 8-bit, 1-component greyscale or 3-component YCbCr/RGB), written
+// from the JPEG structure: DQT/DHT/DRI segment parsing, entropy
+// decoding with byte unstuffing and restart-marker resync,
+// dequantisation, a float separable IDCT, nearest-neighbour chroma
+// upsampling (not libjpeg's fancy triangle filter, so subsampled
+// edges can differ from a fancy decoder by a few levels), and
+// JFIF full-range YCbCr conversion. Progressive, arithmetic,
+// lossless, differential, 12-bit, and 2/4-component frames are
+// errors, never partial pictures. Caps are fail-closed and checked
+// before allocation: 64 MiB of input, the shared 16777216-pixel /
+// 32768-per-axis image cap, and 64 MiB of component planes. A scan
+// that ends before every MCU is decoded, an invalid Huffman code,
+// an AC run past coefficient 63, a wrong restart marker, or any
+// byte after EOI is an error.
+
+fn jpeg_zigzag(k: u64) -> u64 {
+    // Zigzag scan order: index k in scan order -> raster index.
+    let table = [0u64, 1, 8, 16, 9, 2, 3, 10,
+                 17, 24, 32, 25, 18, 11, 4, 5,
+                 12, 19, 26, 33, 40, 48, 41, 34,
+                 27, 20, 13, 6, 7, 14, 21, 28,
+                 35, 42, 49, 56, 57, 50, 43, 36,
+                 29, 22, 15, 23, 30, 37, 44, 51,
+                 58, 59, 52, 45, 38, 31, 39, 46,
+                 53, 60, 61, 54, 47, 55, 62, 63]
+    table[k]
+}
+
+fn jpeg_cos16(k: u64) -> f64 {
+    // cos(k * pi / 16) for k in 0..16.
+    if k == 0 { 1.0 }
+    else if k == 1 { 0.9807852804032304 }
+    else if k == 2 { 0.9238795325112867 }
+    else if k == 3 { 0.8314696123025452 }
+    else if k == 4 { 0.7071067811865476 }
+    else if k == 5 { 0.5555702330196022 }
+    else if k == 6 { 0.3826834323650898 }
+    else if k == 7 { 0.19509032201612825 }
+    else if k == 8 { 0.0 }
+    else if k == 9 { -0.19509032201612825 }
+    else if k == 10 { -0.3826834323650898 }
+    else if k == 11 { -0.5555702330196022 }
+    else if k == 12 { -0.7071067811865476 }
+    else if k == 13 { -0.8314696123025452 }
+    else if k == 14 { -0.9238795325112867 }
+    else if k == 15 { -0.9807852804032304 }
+    else { -1.0 }
+}
+
+fn jpeg_idct_basis(u: u64, x: u64) -> f64 {
+    // C(u) * cos((2x+1) * u * pi / 16), C(0) = 1/sqrt(2).
+    let m = ((2 * x + 1) * u) % 32
+    let k = if m > 16 { 32 - m } else { m }
+    let c = jpeg_cos16(k)
+    if u == 0 { c * 0.7071067811865476 } else { c }
+}
+
+fn jpeg_clamp_round(v: f64) -> u64 {
+    if v <= 0.0 { 0 }
+    else if v >= 255.0 { 255 }
+    else { (v + 0.5).to_u64() }
+}
+
+// Entropy bit reader state, kept in a Vec so helper calls share it:
+// [0] next input byte, [1] bit buffer, [2] bits buffered,
+// [3] marker byte last met where entropy data was expected (0=none).
+fn jpeg_read_bit(data: Vec<u8>, mut state: Vec<u64>) -> Result<u64, str> {
+    if state[2] == 0 {
+        if state[0] >= data.len() {
+            return .Err("truncated JPEG scan data")
+        }
+        let b = data[state[0]].to_u64()
+        if b == 255 {
+            // FF00 is a stuffed data byte; FF followed by anything
+            // else (after FF padding) is a marker, and a marker in
+            // the middle of an MCU means the scan is truncated.
+            let j = state[0] + 1
+            loop {
+                if j < data.len() && data[j] == 255 {
+                    j = j + 1
+                } else { break }
+            }
+            if j >= data.len() {
+                return .Err("truncated JPEG scan data")
+            }
+            if data[j] == 0 {
+                state[1] = 255
+                state[0] = j + 1
+            } else {
+                state[3] = data[j].to_u64()
+                state[0] = j + 1
+                return .Err("truncated JPEG scan: marker FF${state[3]} inside entropy data")
+            }
+        } else {
+            state[1] = b
+            state[0] = state[0] + 1
+        }
+        state[2] = 8
+    }
+    state[2] = state[2] - 1
+    .Ok((state[1] >> state[2]) & 1)
+}
+
+fn jpeg_read_bits(data: Vec<u8>, mut state: Vec<u64>,
+                  count: u64) -> Result<u64, str> {
+    let v: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= count { break }
+        let bit = jpeg_read_bit(data, mut state)
+        if bit is .Err(msg) { return .Err(msg.clone()) }
+        v = (v << 1) | match bit { .Ok(b) => b, .Err(_) => 0 }
+        i = i + 1
+    }
+    .Ok(v)
+}
+
+// Huffman tables, flattened: table t (0..3 DC, 4..7 AC) keeps
+// per-length min/max code and value pointer in arrays indexed
+// t*16 + (len-1), and its symbols in t*256 + index.
+fn jpeg_huff_decode(data: Vec<u8>, mut state: Vec<u64>, table: u64,
+                    min_code: Vec<i64>, max_code: Vec<i64>,
+                    val_ptr: Vec<u64>,
+                    symbols: Vec<u64>) -> Result<u64, str> {
+    let code: i64 = 0
+    let len: u64 = 1
+    loop {
+        if len > 16 { break }
+        let bit = jpeg_read_bit(data, mut state)
+        if bit is .Err(msg) { return .Err(msg.clone()) }
+        code = (code << 1)
+            | match bit { .Ok(b) => b.to_i64(), .Err(_) => 0 }
+        let at = table * 16 + len - 1
+        if max_code[at] >= 0 && code <= max_code[at] {
+            let idx = val_ptr[at] + (code - min_code[at]).to_u64()
+            return .Ok(symbols[table * 256 + idx])
+        }
+        len = len + 1
+    }
+    .Err("invalid JPEG Huffman code in scan data")
+}
+
+fn jpeg_receive_extend(data: Vec<u8>, mut state: Vec<u64>,
+                       size: u64) -> Result<i64, str> {
+    if size == 0 { return .Ok(0) }
+    let got = jpeg_read_bits(data, mut state, size)
+    if got is .Err(msg) { return .Err(msg.clone()) }
+    let v = match got { .Ok(x) => x, .Err(_) => 0 }
+    if v < (1 << (size - 1)) {
+        .Ok(v.to_i64() - ((1 << size) - 1).to_i64())
+    } else {
+        .Ok(v.to_i64())
+    }
+}
+
+// Decode one 8x8 block of component `comp` into its plane at block
+// coordinates (bx, by). dc_pred holds the running DC predictor per
+// component; coeff is a caller-owned 64-entry scratch buffer.
+fn jpeg_decode_block(data: Vec<u8>, mut state: Vec<u64>, comp: u64,
+                     bx: u64, by: u64,
+                     dc_table: u64, ac_table: u64,
+                     quant: Vec<u64>, quant_sel: Vec<u64>,
+                     min_code: Vec<i64>, max_code: Vec<i64>,
+                     val_ptr: Vec<u64>, symbols: Vec<u64>,
+                     mut dc_pred: Vec<i64>, mut coeff: Vec<i64>,
+                     mut planes: Vec<u8>, plane_off: Vec<u64>,
+                     plane_w: Vec<u64>) -> Result<u64, str> {
+    let i: u64 = 0
+    loop {
+        if i >= 64 { break }
+        coeff[i] = 0
+        i = i + 1
+    }
+    let qbase = quant_sel[comp] * 64
+    let cat_r = jpeg_huff_decode(data, mut state, dc_table,
+        min_code, max_code, val_ptr, symbols)
+    if cat_r is .Err(msg) { return .Err(msg.clone()) }
+    let cat = match cat_r { .Ok(v) => v, .Err(_) => 0 }
+    if cat > 11 {
+        return .Err("JPEG DC category ${cat} exceeds 11 for 8-bit samples")
+    }
+    let diff_r = jpeg_receive_extend(data, mut state, cat)
+    if diff_r is .Err(msg) { return .Err(msg.clone()) }
+    dc_pred[comp] = dc_pred[comp]
+        + match diff_r { .Ok(v) => v, .Err(_) => 0 }
+    if dc_pred[comp] < -2048 || dc_pred[comp] > 2047 {
+        return .Err("JPEG DC coefficient ${dc_pred[comp]} is out of range")
+    }
+    coeff[0] = dc_pred[comp] * quant[qbase].to_i64()
+    let k: u64 = 1
+    loop {
+        if k >= 64 { break }
+        let rs_r = jpeg_huff_decode(data, mut state, ac_table,
+            min_code, max_code, val_ptr, symbols)
+        if rs_r is .Err(msg) { return .Err(msg.clone()) }
+        let rs = match rs_r { .Ok(v) => v, .Err(_) => 0 }
+        let run = rs >> 4
+        let size = rs & 15
+        if size == 0 {
+            if run == 15 {
+                // ZRL: sixteen zero coefficients.
+                if k + 16 > 64 {
+                    return .Err("JPEG AC zero run past coefficient 63")
+                }
+                k = k + 16
+                continue
+            }
+            break
+        }
+        k = k + run
+        if k > 63 {
+            return .Err("JPEG AC run past coefficient 63")
+        }
+        let val_r = jpeg_receive_extend(data, mut state, size)
+        if val_r is .Err(msg) { return .Err(msg.clone()) }
+        let val = match val_r { .Ok(v) => v, .Err(_) => 0 }
+        coeff[jpeg_zigzag(k)] = val * quant[qbase + k].to_i64()
+        k = k + 1
+    }
+    // Separable float IDCT with level shift, stored clamped.
+    let tmp = Vec.filled<f64>(64, 0.0)
+    let y: u64 = 0
+    loop {
+        if y >= 8 { break }
+        let x: u64 = 0
+        loop {
+            if x >= 8 { break }
+            let sum = 0.0
+            let u: u64 = 0
+            loop {
+                if u >= 8 { break }
+                let c = coeff[y * 8 + u]
+                if c != 0 {
+                    sum = sum + c.to_f64() * jpeg_idct_basis(u, x)
+                }
+                u = u + 1
+            }
+            tmp[y * 8 + x] = sum
+            x = x + 1
+        }
+        y = y + 1
+    }
+    let yy: u64 = 0
+    loop {
+        if yy >= 8 { break }
+        let xx: u64 = 0
+        loop {
+            if xx >= 8 { break }
+            let sum = 0.0
+            let v: u64 = 0
+            loop {
+                if v >= 8 { break }
+                sum = sum + tmp[v * 8 + xx] * jpeg_idct_basis(v, yy)
+                v = v + 1
+            }
+            let sample = jpeg_clamp_round(sum * 0.25 + 128.0)
+            let at = plane_off[comp]
+                + (by * 8 + yy) * plane_w[comp] + bx * 8 + xx
+            planes[at] = sample.to_u8()
+            xx = xx + 1
+        }
+        yy = yy + 1
+    }
+    .Ok(0)
+}
+
+// After a scan's last MCU (or at a restart boundary) the entropy
+// stream is byte-aligned and a marker must follow. Returns the
+// marker byte; state[0] ends just past it.
+fn jpeg_next_marker(data: Vec<u8>, mut state: Vec<u64>) -> Result<u64, str> {
+    state[2] = 0
+    state[1] = 0
+    if state[0] >= data.len() {
+        return .Err("truncated JPEG: scan data ends without a marker")
+    }
+    if data[state[0]] != 255 {
+        return .Err("JPEG scan data has trailing entropy bytes at byte ${state[0]}")
+    }
+    let j = state[0] + 1
+    loop {
+        if j < data.len() && data[j] == 255 {
+            j = j + 1
+        } else { break }
+    }
+    if j >= data.len() {
+        return .Err("truncated JPEG marker after scan data")
+    }
+    if data[j] == 0 {
+        return .Err("JPEG stuffed byte FF00 where a marker was expected")
+    }
+    state[0] = j + 1
+    .Ok(data[j].to_u64())
+}
+
+pub fn decode_jpeg(data: Vec<u8>) -> Result<Image, str> {
+    if data.len() > 67108864 {
+        return .Err("JPEG input of ${data.len()} bytes exceeds the 67108864-byte limit")
+    }
+    // Header parity with jpeg_metadata: JFIF/EXIF/DRI/DAC rules,
+    // duplicate frames, dimension cap, and no trailing data after
+    // a header-only EOI are all enforced there first.
+    let meta_r = jpeg_metadata(data)
+    if meta_r is .Err(msg) { return .Err(msg.clone()) }
+    let width: u64 = 0
+    let height: u64 = 0
+    let ncomp: u64 = 0
+    let seen_sof = false
+    let comp_id = Vec.filled<u64>(4, 0)
+    let hsamp = Vec.filled<u64>(4, 1)
+    let vsamp = Vec.filled<u64>(4, 1)
+    let quant_sel = Vec.filled<u64>(4, 0)
+    let plane_w = Vec.filled<u64>(4, 0)
+    let plane_h = Vec.filled<u64>(4, 0)
+    let plane_off = Vec.filled<u64>(4, 0)
+    let scanned = Vec.filled<u64>(4, 0)
+    let dc_pred = Vec.filled<i64>(4, 0)
+    let planes = Vec.new<u8>()
+    let hmax: u64 = 1
+    let vmax: u64 = 1
+    let quant = Vec.filled<u64>(256, 0)
+    let quant_present = Vec.filled<u64>(4, 0)
+    let huff_present = Vec.filled<u64>(8, 0)
+    let huff_min = Vec.filled<i64>(128, 0)
+    let huff_max = Vec.filled<i64>(128, -1)
+    let huff_ptr = Vec.filled<u64>(128, 0)
+    let huff_syms = Vec.filled<u64>(2048, 0)
+    let restart_interval: u64 = 0
+    let adobe_transform: i64 = -1
+    let seen_adobe = false
+    let coeff = Vec.filled<i64>(64, 0)
+    let state = Vec.filled<u64>(4, 0)
+    let pos: u64 = 2
+    let pending_marker: u64 = 0
+    let segments: u64 = 0
+    loop {
+        let marker: u64 = 0
+        if pending_marker != 0 {
+            marker = pending_marker
+            pending_marker = 0
+            pos = state[0]
+        } else {
+            if pos >= data.len() {
+                return .Err("truncated JPEG: no end-of-image marker")
+            }
+            if data[pos] != 255 {
+                return .Err("JPEG marker expected at byte ${pos}")
+            }
+            let j = pos + 1
+            loop {
+                if j < data.len() && data[j] == 255 {
+                    j = j + 1
+                } else { break }
+            }
+            if j >= data.len() {
+                return .Err("truncated JPEG marker")
+            }
+            marker = data[j].to_u64()
+            pos = j + 1
+        }
+        segments = segments + 1
+        if segments > 8192 {
+            return .Err("JPEG has implausibly many segments")
+        }
+        if marker == 0 {
+            return .Err("JPEG stuffed byte FF00 in the header")
+        }
+        if marker == 217 {
+            if !seen_sof {
+                return .Err("JPEG has no frame header")
+            }
+            let c: u64 = 0
+            loop {
+                if c >= ncomp { break }
+                if scanned[c] == 0 {
+                    return .Err("JPEG component ${comp_id[c]} was never scanned")
+                }
+                c = c + 1
+            }
+            if pos != data.len() {
+                return .Err("trailing data after JPEG end-of-image marker")
+            }
+            break
+        }
+        if marker == 216 {
+            return .Err("duplicate JPEG start-of-image marker")
+        }
+        if marker == 1 || (marker >= 208 && marker <= 215) {
+            return .Err("JPEG ${jpeg_marker_name(marker)} marker outside scan data")
+        }
+        if pos + 2 > data.len() {
+            return .Err("truncated JPEG segment")
+        }
+        let seg_len = rd_u16be(data, pos)
+        if seg_len < 2 || pos + seg_len > data.len() {
+            return .Err("truncated JPEG segment ${jpeg_marker_name(marker)}")
+        }
+        let body_at = pos + 2
+        let body_len = seg_len - 2
+        if is_sof_marker(marker) {
+            if marker != 192 && marker != 193 {
+                return .Err("JPEG frame type SOF${marker - 192} is not baseline sequential Huffman; pixel decoding is not supported")
+            }
+            if seen_sof {
+                return .Err("duplicate JPEG frame header")
+            }
+            if body_len < 6 {
+                return .Err("truncated JPEG frame header")
+            }
+            seen_sof = true
+            if data[body_at].to_u64() != 8 {
+                return .Err("JPEG sample precision ${data[body_at].to_u64()} is not 8; pixel decoding is not supported")
+            }
+            height = rd_u16be(data, body_at + 1)
+            width = rd_u16be(data, body_at + 3)
+            ncomp = data[body_at + 5].to_u64()
+            if ncomp != 1 && ncomp != 3 {
+                return .Err("JPEG frame has ${ncomp} components; only greyscale and 3-component frames decode")
+            }
+            if body_len != 6 + 3 * ncomp {
+                return .Err("JPEG frame header length does not match its component count")
+            }
+            let checked = checked_pixel_bytes(width, height)
+            if checked is .Err(msg) { return .Err(msg.clone()) }
+            let c: u64 = 0
+            loop {
+                if c >= ncomp { break }
+                let at = body_at + 6 + 3 * c
+                comp_id[c] = data[at].to_u64()
+                hsamp[c] = data[at + 1].to_u64() >> 4
+                vsamp[c] = data[at + 1].to_u64() & 15
+                quant_sel[c] = data[at + 2].to_u64()
+                if hsamp[c] < 1 || hsamp[c] > 4
+                    || vsamp[c] < 1 || vsamp[c] > 4 {
+                    return .Err("JPEG component sampling factor is outside 1..4 per axis")
+                }
+                if quant_sel[c] > 3 {
+                    return .Err("JPEG component quantisation table is outside 0..3")
+                }
+                if hsamp[c] > hmax { hmax = hsamp[c] }
+                if vsamp[c] > vmax { vmax = vsamp[c] }
+                let d: u64 = 0
+                loop {
+                    if d >= c { break }
+                    if comp_id[d] == comp_id[c] {
+                        return .Err("duplicate JPEG component ID ${comp_id[c]} in frame header")
+                    }
+                    d = d + 1
+                }
+                c = c + 1
+            }
+            // Component planes, padded to whole 8x8 blocks, capped
+            // in total before the allocation happens.
+            let total: u64 = 0
+            let c2: u64 = 0
+            loop {
+                if c2 >= ncomp { break }
+                let samples_w = (width * hsamp[c2] + hmax - 1) / hmax
+                let samples_h = (height * vsamp[c2] + vmax - 1) / vmax
+                plane_w[c2] = ((samples_w + 7) / 8) * 8
+                plane_h[c2] = ((samples_h + 7) / 8) * 8
+                plane_off[c2] = total
+                total = total + plane_w[c2] * plane_h[c2]
+                if total > 67108864 {
+                    return .Err("JPEG component planes exceed the 67108864-byte limit")
+                }
+                c2 = c2 + 1
+            }
+            planes = Vec.filled<u8>(total, 0)
+        } else if marker == 219 {
+            // DQT: one or more tables, 8-bit or 16-bit entries.
+            let at = body_at
+            let end = body_at + body_len
+            if body_len == 0 {
+                return .Err("empty JPEG quantisation segment")
+            }
+            loop {
+                if at >= end { break }
+                let pq = data[at].to_u64() >> 4
+                let tq = data[at].to_u64() & 15
+                if pq > 1 || tq > 3 {
+                    return .Err("JPEG quantisation table header ${data[at].to_u64()} is invalid")
+                }
+                let entry_bytes = if pq == 0 { 64 } else { 128 }
+                if at + 1 + entry_bytes > end {
+                    return .Err("truncated JPEG quantisation table")
+                }
+                let i: u64 = 0
+                loop {
+                    if i >= 64 { break }
+                    let v = if pq == 0 {
+                        data[at + 1 + i].to_u64()
+                    } else {
+                        rd_u16be(data, at + 1 + 2 * i)
+                    }
+                    if v == 0 {
+                        return .Err("JPEG quantisation table ${tq} has a zero entry")
+                    }
+                    quant[tq * 64 + i] = v
+                    i = i + 1
+                }
+                quant_present[tq] = 1
+                at = at + 1 + entry_bytes
+            }
+            if at != end {
+                return .Err("JPEG quantisation segment does not end on a table boundary")
+            }
+        } else if marker == 196 {
+            // DHT: one or more Huffman tables.
+            let at = body_at
+            let end = body_at + body_len
+            if body_len == 0 {
+                return .Err("empty JPEG Huffman segment")
+            }
+            loop {
+                if at >= end { break }
+                let class = data[at].to_u64() >> 4
+                let id = data[at].to_u64() & 15
+                if class > 1 || id > 3 {
+                    return .Err("JPEG Huffman table header ${data[at].to_u64()} is invalid")
+                }
+                if at + 17 > end {
+                    return .Err("truncated JPEG Huffman table")
+                }
+                let total_syms: u64 = 0
+                let len: u64 = 1
+                loop {
+                    if len > 16 { break }
+                    total_syms = total_syms + data[at + len].to_u64()
+                    len = len + 1
+                }
+                if total_syms == 0 || total_syms > 256 {
+                    return .Err("JPEG Huffman table declares ${total_syms} symbols")
+                }
+                if at + 17 + total_syms > end {
+                    return .Err("truncated JPEG Huffman table symbols")
+                }
+                let table = class * 4 + id
+                let code: i64 = 0
+                let ptr: u64 = 0
+                let len2: u64 = 1
+                loop {
+                    if len2 > 16 { break }
+                    let count = data[at + len2].to_u64()
+                    let slot = table * 16 + len2 - 1
+                    if count == 0 {
+                        huff_max[slot] = -1
+                        huff_min[slot] = 0
+                        huff_ptr[slot] = ptr
+                    } else {
+                        if code + count.to_i64() > (1 << len2).to_i64() {
+                            return .Err("JPEG Huffman table is oversubscribed at code length ${len2}")
+                        }
+                        huff_min[slot] = code
+                        huff_max[slot] = code + count.to_i64() - 1
+                        huff_ptr[slot] = ptr
+                        code = code + count.to_i64()
+                        ptr = ptr + count
+                    }
+                    code = code << 1
+                    len2 = len2 + 1
+                }
+                let i: u64 = 0
+                loop {
+                    if i >= total_syms { break }
+                    let sym = data[at + 17 + i].to_u64()
+                    if class == 0 && sym > 11 {
+                        return .Err("JPEG DC Huffman symbol ${sym} exceeds category 11")
+                    }
+                    if class == 1 && (sym & 15) == 0
+                        && sym != 0 && sym != 240 {
+                        return .Err("JPEG AC Huffman symbol ${sym} has size 0 but is not EOB or ZRL")
+                    }
+                    huff_syms[table * 256 + i] = sym
+                    i = i + 1
+                }
+                huff_present[table] = 1
+                at = at + 17 + total_syms
+            }
+            if at != end {
+                return .Err("JPEG Huffman segment does not end on a table boundary")
+            }
+        } else if marker == 221 {
+            if body_len != 2 {
+                return .Err("JPEG DRI segment is not one 16-bit interval")
+            }
+            restart_interval = rd_u16be(data, body_at)
+        } else if marker == 218 {
+            // SOS: entropy-coded scan.
+            if !seen_sof {
+                return .Err("JPEG scan before any frame header")
+            }
+            if body_len < 1 {
+                return .Err("truncated JPEG scan header")
+            }
+            let ns = data[body_at].to_u64()
+            if ns < 1 || ns > 3 || body_len != 4 + 2 * ns {
+                return .Err("JPEG scan header length does not match its component count")
+            }
+            if ns > 1 && ns != ncomp {
+                return .Err("JPEG partial interleaved scan of ${ns} of ${ncomp} components is not supported")
+            }
+            let ss = data[body_at + 1 + 2 * ns].to_u64()
+            let se = data[body_at + 2 + 2 * ns].to_u64()
+            let ah_al = data[body_at + 3 + 2 * ns].to_u64()
+            if ss != 0 || se != 63 || ah_al != 0 {
+                return .Err("JPEG scan spectral parameters ${ss}/${se}/${ah_al} are not a full sequential scan")
+            }
+            let scan_comp = Vec.filled<u64>(3, 0)
+            let scan_dc = Vec.filled<u64>(3, 0)
+            let scan_ac = Vec.filled<u64>(3, 0)
+            let sampling_sum: u64 = 0
+            let s: u64 = 0
+            loop {
+                if s >= ns { break }
+                let cid = data[body_at + 1 + 2 * s].to_u64()
+                let tables = data[body_at + 2 + 2 * s].to_u64()
+                let td = tables >> 4
+                let ta = tables & 15
+                if td > 3 || ta > 3 {
+                    return .Err("JPEG scan Huffman table selector is outside 0..3")
+                }
+                let found: i64 = -1
+                let c: u64 = 0
+                loop {
+                    if c >= ncomp { break }
+                    if comp_id[c] == cid { found = c.to_i64() }
+                    c = c + 1
+                }
+                if found < 0 {
+                    return .Err("JPEG scan references unknown component ${cid}")
+                }
+                let comp = found.to_u64()
+                if scanned[comp] != 0 {
+                    return .Err("JPEG component ${cid} is scanned twice")
+                }
+                let d: u64 = 0
+                loop {
+                    if d >= s { break }
+                    if scan_comp[d] == comp {
+                        return .Err("JPEG scan lists component ${cid} twice")
+                    }
+                    d = d + 1
+                }
+                if quant_present[quant_sel[comp]] == 0 {
+                    return .Err("JPEG component ${cid} has no quantisation table")
+                }
+                if huff_present[td] == 0 || huff_present[4 + ta] == 0 {
+                    return .Err("JPEG scan uses an undefined Huffman table")
+                }
+                scan_comp[s] = comp
+                scan_dc[s] = td
+                scan_ac[s] = 4 + ta
+                sampling_sum = sampling_sum + hsamp[comp] * vsamp[comp]
+                s = s + 1
+            }
+            if ns > 1 && sampling_sum > 10 {
+                return .Err("JPEG interleaved scan sampling sum ${sampling_sum} exceeds 10")
+            }
+            let mcus_x: u64 = 0
+            let mcus_y: u64 = 0
+            if ns == 1 {
+                mcus_x = plane_w[scan_comp[0]] / 8
+                mcus_y = plane_h[scan_comp[0]] / 8
+            } else {
+                mcus_x = (width + 8 * hmax - 1) / (8 * hmax)
+                mcus_y = (height + 8 * vmax - 1) / (8 * vmax)
+            }
+            let total_mcus = mcus_x * mcus_y
+            state[0] = pos + seg_len
+            state[1] = 0
+            state[2] = 0
+            state[3] = 0
+            let dc_reset: u64 = 0
+            loop {
+                if dc_reset >= 4 { break }
+                dc_pred[dc_reset] = 0
+                dc_reset = dc_reset + 1
+            }
+            let mcu: u64 = 0
+            let rst_expected: u64 = 0
+            loop {
+                if mcu >= total_mcus { break }
+                if restart_interval > 0 && mcu > 0
+                    && mcu % restart_interval == 0 {
+                    let rst_r = jpeg_next_marker(data, mut state)
+                    if rst_r is .Err(msg) { return .Err(msg.clone()) }
+                    let rst = match rst_r { .Ok(v) => v, .Err(_) => 0 }
+                    if rst != 208 + rst_expected {
+                        return .Err("JPEG restart marker FF${rst} where RST${rst_expected} was expected")
+                    }
+                    rst_expected = (rst_expected + 1) % 8
+                    let r: u64 = 0
+                    loop {
+                        if r >= 4 { break }
+                        dc_pred[r] = 0
+                        r = r + 1
+                    }
+                }
+                let mcu_x = mcu % mcus_x
+                let mcu_y = mcu / mcus_x
+                let s2: u64 = 0
+                loop {
+                    if s2 >= ns { break }
+                    let comp = scan_comp[s2]
+                    let blocks_x = if ns == 1 { 1 } else { hsamp[comp] }
+                    let blocks_y = if ns == 1 { 1 } else { vsamp[comp] }
+                    let byy: u64 = 0
+                    loop {
+                        if byy >= blocks_y { break }
+                        let bxx: u64 = 0
+                        loop {
+                            if bxx >= blocks_x { break }
+                            let bx = if ns == 1 { mcu_x }
+                                else { mcu_x * hsamp[comp] + bxx }
+                            let by = if ns == 1 { mcu_y }
+                                else { mcu_y * vsamp[comp] + byy }
+                            let done = jpeg_decode_block(data, mut state,
+                                comp, bx, by, scan_dc[s2], scan_ac[s2],
+                                quant, quant_sel, huff_min, huff_max,
+                                huff_ptr, huff_syms, mut dc_pred, mut coeff,
+                                mut planes, plane_off, plane_w)
+                            if done is .Err(msg) {
+                                return .Err(msg.clone())
+                            }
+                            bxx = bxx + 1
+                        }
+                        byy = byy + 1
+                    }
+                    s2 = s2 + 1
+                }
+                mcu = mcu + 1
+            }
+            let s3: u64 = 0
+            loop {
+                if s3 >= ns { break }
+                scanned[scan_comp[s3]] = 1
+                s3 = s3 + 1
+            }
+            let next_r = jpeg_next_marker(data, mut state)
+            if next_r is .Err(msg) { return .Err(msg.clone()) }
+            pending_marker = match next_r { .Ok(v) => v, .Err(_) => 0 }
+            pos = state[0]
+            continue
+        } else if marker == 238 && body_len >= 5
+            && bytes_to_str(data, body_at, body_at + 5) == "Adobe" {
+            // APP14 Adobe: transform byte decides RGB vs YCbCr.
+            if seen_adobe {
+                return .Err("duplicate JPEG Adobe APP14 segment")
+            }
+            seen_adobe = true
+            if body_len < 12 {
+                return .Err("truncated JPEG Adobe APP14 segment")
+            }
+            adobe_transform = data[body_at + 11].to_i64()
+            if adobe_transform > 2 {
+                return .Err("JPEG Adobe transform ${adobe_transform} is unknown")
+            }
+        } else if marker >= 224 && marker <= 239 {
+            // Other APPn segments carry no pixel data.
+        } else if marker == 254 {
+            // COM, already size-capped by jpeg_metadata.
+        } else if marker == 204 {
+            return .Err("JPEG arithmetic coding (DAC) is not supported")
+        } else {
+            return .Err("JPEG marker ${jpeg_marker_name(marker)} is not supported by the pixel decoder")
+        }
+        pos = pos + seg_len
+    }
+    // Compose RGBA from the component planes.
+    let made = Image.new(width, height)
+    if made is .Err(msg) { return .Err(msg.clone()) }
+    let img = match made { .Ok(v) => v, .Err(_) => Image {} }
+    let rgb_mode = ncomp == 3 && (adobe_transform == 0
+        || (adobe_transform < 0 && comp_id[0] == 82
+            && comp_id[1] == 71 && comp_id[2] == 66))
+    if ncomp == 3 && adobe_transform == 2 {
+        return .Err("JPEG Adobe YCCK transform needs 4 components")
+    }
+    let y: u64 = 0
+    loop {
+        if y >= height { break }
+        let x: u64 = 0
+        loop {
+            if x >= width { break }
+            let sample = Vec.filled<u64>(3, 0)
+            let c: u64 = 0
+            loop {
+                if c >= ncomp { break }
+                let sx = x * hsamp[c] / hmax
+                let sy = y * vsamp[c] / vmax
+                sample[c] = planes[plane_off[c]
+                    + sy * plane_w[c] + sx].to_u64()
+                c = c + 1
+            }
+            let at = (y * width + x) * 4
+            if ncomp == 1 {
+                img.pixels[at] = sample[0].to_u8()
+                img.pixels[at + 1] = sample[0].to_u8()
+                img.pixels[at + 2] = sample[0].to_u8()
+            } else if rgb_mode {
+                img.pixels[at] = sample[0].to_u8()
+                img.pixels[at + 1] = sample[1].to_u8()
+                img.pixels[at + 2] = sample[2].to_u8()
+            } else {
+                let yy = sample[0].to_f64()
+                let cb = sample[1].to_f64() - 128.0
+                let cr = sample[2].to_f64() - 128.0
+                img.pixels[at] = jpeg_clamp_round(
+                    yy + 1.402 * cr).to_u8()
+                img.pixels[at + 1] = jpeg_clamp_round(
+                    yy - 0.344136286 * cb - 0.714136286 * cr).to_u8()
+                img.pixels[at + 2] = jpeg_clamp_round(
+                    yy + 1.772 * cb).to_u8()
+            }
+            img.pixels[at + 3] = 255
+            x = x + 1
+        }
+        y = y + 1
+    }
+    .Ok(img)
+}
+
+// ---------- GIF pixel decoding ----------
+//
+// First-frame decoding: the whole file is first validated by
+// gif_metadata (every frame's block structure and LZW expansion
+// count), then the first frame's LZW stream is decoded for real
+// into palette indices, de-interlaced when the descriptor says so,
+// and composited on the logical screen. The canvas starts as the
+// background colour (transparent black without a global table);
+// transparent frame pixels leave the canvas untouched, and palette
+// indices past the colour table read as black, matching the
+// metadata reader's documented rule. Later frames are validated
+// but not composited: animation playback is the caller's job.
+// Caps: 64 MiB of input and the shared pixel cap on the canvas,
+// both checked before allocation; the LZW output must equal the
+// frame's pixel count exactly, so a bomb stream is an error.
+
+fn gif_lzw_decode(stream: Vec<u8>, min_code: u64,
+                  expected: u64) -> Result<Vec<u8>, str> {
+    let clear = 1 << min_code
+    let eoi = clear + 1
+    let prefix = Vec.filled<i64>(4096, -1)
+    let suffix = Vec.filled<u8>(4096, 0)
+    let i: u64 = 0
+    loop {
+        if i >= 256 { break }
+        suffix[i] = i.to_u8()
+        i = i + 1
+    }
+    let out = Vec.new<u8>()
+    let stack = Vec.filled<u8>(4097, 0)
+    let next_code = eoi + 1
+    let code_size = min_code + 1
+    let prev_code: i64 = -1
+    let bit_pos: u64 = 0
+    let seen_clear = false
+    let seen_eoi = false
+    loop {
+        if bit_pos + code_size > stream.len() * 8 { break }
+        let byte_at = bit_pos / 8
+        let shift = bit_pos % 8
+        let chunk: u64 = 0
+        let j: u64 = 0
+        loop {
+            if j >= 3 || byte_at + j >= stream.len() { break }
+            chunk = chunk | (stream[byte_at + j].to_u64() << (8 * j))
+            j = j + 1
+        }
+        let code = (chunk >> shift) & ((1 << code_size) - 1)
+        bit_pos = bit_pos + code_size
+        if !seen_clear && code != clear {
+            return .Err("GIF LZW stream does not start with a clear code")
+        }
+        if code == clear {
+            seen_clear = true
+            next_code = eoi + 1
+            code_size = min_code + 1
+            prev_code = -1
+            continue
+        }
+        if code == eoi {
+            seen_eoi = true
+            break
+        }
+        if prev_code < 0 {
+            if code >= clear {
+                return .Err("GIF LZW code ${code} after a clear code is not a literal")
+            }
+            if out.len() + 1 > expected {
+                return .Err("GIF LZW stream expands past its frame's ${expected} pixels")
+            }
+            out.push(code.to_u8())
+            prev_code = code.to_i64()
+            continue
+        }
+        if code > next_code {
+            return .Err("GIF LZW code ${code} exceeds the dictionary size ${next_code}")
+        }
+        // Walk the entry's prefix chain into the stack (reversed).
+        // The KwKwK case (code == next_code) is the previous entry
+        // plus its own first character.
+        let walk = if code == next_code {
+            prev_code
+        } else {
+            code.to_i64()
+        }
+        let depth: u64 = 0
+        loop {
+            if walk < 0 { break }
+            if depth > 4096 {
+                return .Err("GIF LZW dictionary chain is cyclic")
+            }
+            stack[depth] = suffix[walk.to_u64()]
+            depth = depth + 1
+            walk = prefix[walk.to_u64()]
+        }
+        if depth == 0 {
+            return .Err("GIF LZW code ${code} has an empty dictionary entry")
+        }
+        let first_char = stack[depth - 1]
+        let entry_len = if code == next_code { depth + 1 } else { depth }
+        if out.len() + entry_len > expected {
+            return .Err("GIF LZW stream expands past its frame's ${expected} pixels")
+        }
+        let d = depth
+        loop {
+            if d == 0 { break }
+            d = d - 1
+            out.push(stack[d])
+        }
+        if code == next_code {
+            out.push(first_char)
+        }
+        if next_code < 4096 {
+            prefix[next_code] = prev_code
+            suffix[next_code] = first_char
+            next_code = next_code + 1
+            if next_code == (1 << code_size) && code_size < 12 {
+                code_size = code_size + 1
+            }
+        }
+        prev_code = code.to_i64()
+    }
+    if !seen_eoi {
+        return .Err("GIF LZW stream has no end-of-information code")
+    }
+    if out.len() != expected {
+        return .Err("GIF LZW stream expands to ${out.len()} pixels, expected ${expected}")
+    }
+    let tail = (bit_pos + 7) / 8
+    loop {
+        if tail >= stream.len() { break }
+        if stream[tail] != 0 {
+            return .Err("non-padding data after GIF LZW end-of-information code")
+        }
+        tail = tail + 1
+    }
+    .Ok(out)
+}
+
+pub fn decode_gif(data: Vec<u8>) -> Result<Image, str> {
+    if data.len() > 67108864 {
+        return .Err("GIF input of ${data.len()} bytes exceeds the 67108864-byte limit")
+    }
+    // Whole-file structural validation first (all frames), so the
+    // first-frame walk below can trust the block layout.
+    let meta_r = gif_metadata(data)
+    if meta_r is .Err(msg) { return .Err(msg.clone()) }
+    let canvas_w = rd_u16le(data, 6)
+    let canvas_h = rd_u16le(data, 8)
+    let packed = data[10].to_u64()
+    let bg_index = data[11].to_u64()
+    let pos: u64 = 13
+    let gct_at: u64 = 0
+    let gct_entries: u64 = 0
+    if packed & 128 != 0 {
+        gct_entries = 1 << ((packed & 7) + 1)
+        gct_at = pos
+        pos = pos + 3 * gct_entries
+    }
+    let trans_index: i64 = -1
+    loop {
+        if pos >= data.len() {
+            return .Err("GIF contains no image")
+        }
+        let introducer = data[pos].to_u64()
+        if introducer == 33 {
+            let label = data[pos + 1].to_u64()
+            if label == 249 {
+                let gce_packed = data[pos + 3].to_u64()
+                if gce_packed & 1 != 0 {
+                    trans_index = data[pos + 6].to_i64()
+                } else {
+                    trans_index = -1
+                }
+            }
+            let first_want: u64 = if label == 249 { 4 }
+                else if label == 255 { 11 }
+                else if label == 1 { 12 }
+                else { 0 }
+            let walked = gif_skip_sub_blocks(data, pos + 2, first_want)
+            if walked is .Err(msg) { return .Err(msg.clone()) }
+            pos = match walked { .Ok(v) => v, .Err(_) => pos }
+            continue
+        }
+        if introducer != 44 {
+            return .Err("GIF contains no image before its trailer")
+        }
+        let left = rd_u16le(data, pos + 1)
+        let top = rd_u16le(data, pos + 3)
+        let frame_w = rd_u16le(data, pos + 5)
+        let frame_h = rd_u16le(data, pos + 7)
+        let frame_packed = data[pos + 9].to_u64()
+        let interlaced = frame_packed & 64 != 0
+        pos = pos + 10
+        let palette_at = gct_at
+        let palette_entries = gct_entries
+        if frame_packed & 128 != 0 {
+            palette_entries = 1 << ((frame_packed & 7) + 1)
+            palette_at = pos
+            pos = pos + 3 * palette_entries
+        }
+        let min_code = data[pos].to_u64()
+        pos = pos + 1
+        let stream = Vec.new<u8>()
+        loop {
+            let block_len = data[pos].to_u64()
+            pos = pos + 1
+            if block_len == 0 { break }
+            let i: u64 = 0
+            loop {
+                if i >= block_len { break }
+                stream.push(data[pos + i])
+                i = i + 1
+            }
+            pos = pos + block_len
+        }
+        let indices_r = gif_lzw_decode(stream, min_code,
+            frame_w * frame_h)
+        if indices_r is .Err(msg) { return .Err(msg.clone()) }
+        let indices = match indices_r {
+            .Ok(v) => v, .Err(_) => Vec.new<u8>(),
+        }
+        let made = Image.new(canvas_w, canvas_h)
+        if made is .Err(msg) { return .Err(msg.clone()) }
+        let img = match made { .Ok(v) => v, .Err(_) => Image {} }
+        if gct_entries > 0 && bg_index < gct_entries {
+            let bg_at = gct_at + 3 * bg_index
+            let i: u64 = 0
+            loop {
+                if i >= img.pixels.len() { break }
+                img.pixels[i] = data[bg_at]
+                img.pixels[i + 1] = data[bg_at + 1]
+                img.pixels[i + 2] = data[bg_at + 2]
+                img.pixels[i + 3] = 255
+                i = i + 4
+            }
+        }
+        // De-interlace: stream rows arrive in pass order
+        // (0,8..), (4,12..), (2,6..), (1,3..).
+        let row_map = Vec.filled<u64>(frame_h, 0)
+        if interlaced {
+            let starts = [0u64, 4, 2, 1]
+            let steps = [8u64, 8, 4, 2]
+            let src_row: u64 = 0
+            let pass: u64 = 0
+            loop {
+                if pass >= 4 { break }
+                let row = starts[pass]
+                loop {
+                    if row >= frame_h { break }
+                    row_map[src_row] = row
+                    src_row = src_row + 1
+                    row = row + steps[pass]
+                }
+                pass = pass + 1
+            }
+        } else {
+            let r: u64 = 0
+            loop {
+                if r >= frame_h { break }
+                row_map[r] = r
+                r = r + 1
+            }
+        }
+        let i2: u64 = 0
+        loop {
+            if i2 >= indices.len() { break }
+            let index = indices[i2].to_u64()
+            if trans_index < 0 || index.to_i64() != trans_index {
+                let fx = i2 % frame_w
+                let fy = row_map[i2 / frame_w]
+                let at = ((top + fy) * canvas_w + left + fx) * 4
+                if index < palette_entries {
+                    let pal_at = palette_at + 3 * index
+                    img.pixels[at] = data[pal_at]
+                    img.pixels[at + 1] = data[pal_at + 1]
+                    img.pixels[at + 2] = data[pal_at + 2]
+                } else {
+                    img.pixels[at] = 0
+                    img.pixels[at + 1] = 0
+                    img.pixels[at + 2] = 0
+                }
+                img.pixels[at + 3] = 255
+            }
+            i2 = i2 + 1
+        }
+        return .Ok(img)
+    }
+}
+
+// Decode by sniffing the header: PNG, BMP, PPM/PGM, baseline
+// JPEG and first-frame GIF produce pixels.
 pub fn decode(data: Vec<u8>) -> Result<Image, str> {
     if is_png(data) { return decode_png(data) }
     if data.len() >= 2 && data[0] == 66 && data[1] == 77 {
@@ -2883,10 +3996,10 @@ pub fn decode(data: Vec<u8>) -> Result<Image, str> {
         return decode_ppm(data)
     }
     if data.len() >= 2 && data[0] == 255 && data[1] == 216 {
-        return .Err("JPEG pixel decoding is not supported; jpeg_metadata() reads its header")
+        return decode_jpeg(data)
     }
     if data.len() >= 3 && bytes_to_str(data, 0, 3) == "GIF" {
-        return .Err("GIF pixel decoding is not supported; metadata() reads its header")
+        return decode_gif(data)
     }
-    .Err("unrecognised image format (decodable: PNG, BMP, PPM/PGM)")
+    .Err("unrecognised image format (decodable: PNG, BMP, PPM/PGM, JPEG, GIF)")
 }

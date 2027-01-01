@@ -5,6 +5,22 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
+- JPEG and GIF pixel decoding: `decode_jpeg` decodes baseline /
+  extended-sequential Huffman DCT frames (SOF0/SOF1, 8-bit,
+  greyscale and 3-component YCbCr/RGB, any 1..4 chroma
+  subsampling with nearest upsampling, DQT/DHT/DRI restart
+  markers, multiple sequential scans, float IDCT) and
+  `decode_gif` decodes the first GIF frame (real LZW, interlace,
+  transparency, offset compositing on the background colour);
+  `decode()` dispatches to both. Progressive/arithmetic/12-bit/
+  CMYK JPEGs and later GIF frames remain metadata-only. Caps are
+  fail-closed before allocation (64 MiB input, shared pixel cap,
+  64 MiB JPEG planes); truncated scans, invalid Huffman/LZW
+  codes, giant-dimension headers and trailing payloads are
+  errors. Breaking: `decode()` on a JPEG or GIF now returns
+  pixels (or a decode error) instead of the former
+  "not supported" error.
+
 - Audit 2026-12-31 fixer round (BLOODSTACK-IMAGE-01..08 + Rumi
   Batch4 P2): pixel cap lowered from 268435456 (1 GiB RGBA) to
   16777216 pixels / 32768 per axis (64 MiB RGBA) so decoder peak

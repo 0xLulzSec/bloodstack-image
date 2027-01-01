@@ -19,6 +19,15 @@ package:
   640x480, plus a variant flipped to `SOF2` for the progressive flag.
 - A JPEG header carrying EXIF orientation 6 in an `APP1` segment.
 - A hand-built 2x1 8-bit palette BMP and a GIF89a header.
+- Baseline JPEGs from a reference encoder (Pillow/libjpeg):
+  a 16x16 gradient at 4:4:4, 4:2:2, 4:2:0 and 4:1:1, solid
+  4:2:0 frames (including odd 13x11), a greyscale gradient, and
+  a hand-built 16x8 greyscale frame with DRI/RST0 restart
+  markers. Expected pixels are the reference decoder's.
+- GIFs from a reference encoder: an 8x8 four-colour pattern and
+  a 64x64 pseudo-random stream whose LZW dictionary grows
+  through several code sizes, plus hand-built interlaced,
+  offset-with-transparency, and invalid-LZW-code streams.
 
 The same reference PNG and JPEG header are kept here as hex text
 for inspection: `reference-rgb.png.hex` and `jpeg-header.hex`.

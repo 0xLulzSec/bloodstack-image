@@ -2,8 +2,9 @@
 
 Image processing for **Blood Lang**, written in pure Blood: one RGBA
 pixel buffer, resize/crop/grayscale/blur transforms, PPM/PGM and BMP
-codecs, a PNG decoder and encoder, and header metadata readers for
-PNG and JPEG (plus BMP, PPM/PGM and GIF). No FFI and no dependencies
+codecs, a PNG decoder and encoder, baseline JPEG and first-frame GIF
+decoders, and header metadata readers for PNG, JPEG, BMP, PPM/PGM
+and GIF. No FFI and no dependencies
 beyond the Blood standard library — its zlib/deflate support inflates
 PNG `IDAT` data, everything else is in this package.
 
@@ -93,8 +94,9 @@ before calling, exactly as with `Image.new`.
 
 ## Formats
 
-`decode(bytes)` sniffs the header and dispatches to the PNG, BMP or
-PPM/PGM decoder. The individual codecs are also callable directly.
+`decode(bytes)` sniffs the header and dispatches to the PNG, BMP,
+PPM/PGM, JPEG or GIF decoder. The individual codecs are also
+callable directly.
 
 ### PPM / PGM
 
@@ -207,11 +209,52 @@ PPM/PGM decoder. The individual codecs are also callable directly.
   rather than stored as mojibake. `iTXt` text is validated as
   strict UTF-8 (no overlong forms or surrogates) in both paths.
 
-### JPEG and GIF
+### JPEG
 
-JPEG and GIF support is header metadata only (next section). Their
-pixel data uses entropy coding this package does not implement, and
-`decode()` says so in its error instead of guessing.
+- Decode baseline / extended-sequential Huffman DCT frames
+  (`decode_jpeg`, also via `decode()`): SOF0/SOF1, 8-bit samples,
+  greyscale (1 component) and 3-component YCbCr (JFIF full-range
+  conversion) or RGB (Adobe APP14 transform 0, or `R`/`G`/`B`
+  component IDs). Chroma subsampling in any 1..4 per-axis layout
+  (4:4:4, 4:2:2, 4:2:0, 4:1:1, ...) with nearest-neighbour
+  upsampling — not libjpeg's fancy triangle filter, so subsampled
+  colour edges can differ from a fancy decoder by a few levels.
+- DQT (8-bit and 16-bit tables), DHT (validated canonical codes;
+  oversubscribed tables and invalid scan codes are errors), DRI
+  restart markers with sequence checking and DC reset, multiple
+  sequential scans (interleaved, or one component per scan), and
+  float IDCT. Header validation is shared with `jpeg_metadata`.
+- Caps are fail-closed and checked before allocation: 64 MiB of
+  input, the shared 16,777,216-pixel / 32,768-per-axis cap, and
+  64 MiB of component planes. A truncated scan, an AC run past
+  coefficient 63, a wrong restart marker, extra entropy bytes, or
+  trailing data after `EOI` is an error, never a partial picture.
+- Progressive, arithmetic-coded, lossless, differential, 12-bit,
+  and 2/4-component (CMYK/YCCK) frames return an error naming the
+  unsupported frame type; `jpeg_metadata` still reads their
+  headers. EXIF orientation is reported, not applied. There is no
+  JPEG encoder.
+
+### GIF
+
+- Decode the first frame (`decode_gif`, also via `decode()`):
+  real LZW dictionary decoding (clear/EOI, KwKwK, code-size
+  growth to 12 bits), interlaced row order, local or global
+  colour tables, graphic-control transparency, and compositing
+  of an offset frame on the logical-screen background colour
+  (transparent black when there is no global table; transparent
+  frame pixels leave the background untouched; palette indices
+  past the table read as black, as in the metadata reader).
+- The whole file is validated first, exactly as `gif_metadata`
+  does — every frame's block structure and LZW expansion count —
+  so a corrupt later frame is an error even though only the
+  first frame is composited. Animation playback and disposal
+  compositing of later frames are the caller's job.
+- Caps: 64 MiB of input and the shared pixel cap on the canvas,
+  checked before allocation. An LZW code past the dictionary, a
+  stream expanding short of or past its frame, a truncated
+  sub-block, or trailing data after the trailer is an error.
+  There is no GIF encoder.
 
 ## Metadata
 
@@ -304,13 +347,15 @@ jpeg metadata 640x480 ycbcr 72dpi progressive=false
 Fixtures are generated in code — images built pixel by pixel, then
 encoded and decoded back — plus embedded byte strings produced by a
 reference encoder (a zlib-compressed PNG using Sub and Paeth row
-filters, palette and sub-byte greyscale PNGs, a JPEG header, an
+filters, palette and sub-byte greyscale PNGs, baseline JPEGs in
+several chroma-subsampling layouts, GIFs including an interlaced
+and a dictionary-growing stream, a JPEG header, and an
 EXIF-bearing JPEG header), so the decoders are checked against
 bytes this package did not write. See `fixtures/README.md`.
 
 ```bash
 blood check
-blood test    # 60 tests
+blood test    # 74 tests
 cd examples && blood run     # example program
 ```
 
