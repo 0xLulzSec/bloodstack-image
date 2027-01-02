@@ -1,7 +1,7 @@
 /// Image processing for Blood: an RGBA pixel buffer with resize, crop, grayscale and blur, plus PPM, BMP and PNG codecs and PNG/JPEG metadata parsing.
 Package {
     name: "bloodstack_image"
-    version: "0.1.2"
+    version: "0.1.3"
     caps: []
     deps: []
 }
